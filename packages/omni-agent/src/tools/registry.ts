@@ -30,6 +30,8 @@ export class ToolRegistry {
 
 /* ─────────────────────────── Builtin tools ────────────────────────────── */
 
+import { isBinary, truncateResult } from "../providers/client.js";
+import { MAX_READ_BYTES } from "../types.js";
 import { tool } from "./tool.js";
 
 /**
@@ -111,8 +113,22 @@ export const readFileTool = tool({
   execute: async (args) => {
     try {
       const fs = await import("node:fs/promises");
-      const content = await fs.readFile(String(args.path), "utf-8");
-      return { content: content.slice(0, 50_000) };
+      // Codex-style safeguards: hard size cap and binary detection — trying
+      // to read a large binary as text would poison the context.
+      let stats: { size: number };
+      try {
+        stats = await fs.stat(String(args.path));
+      } catch {
+        return { content: `Error reading file: not found: ${args.path as string}`, isError: true };
+      }
+      if (stats.size > MAX_READ_BYTES) {
+        return { content: `File too large to read (${stats.size} bytes). Max is ${MAX_READ_BYTES} bytes. Summarize or split the file first.`, isError: true };
+      }
+      const buffer = await fs.readFile(String(args.path));
+      if (isBinary(buffer)) {
+        return { content: `Cannot read binary file "${args.path as string}" (detected null bytes). Use a dedicated parser or shell tool to inspect it.`, isError: true };
+      }
+      return { content: buffer.toString("utf-8") };
     } catch (err) {
       return { content: `Error reading file: ${(err as Error).message}`, isError: true };
     }
@@ -251,21 +267,33 @@ export const shellTool = tool({
     type: "object",
     properties: {
       command: { type: "string", description: "Shell command to execute" },
-      timeout_ms: { type: "integer", description: "Timeout in ms (default 30000)" },
+      timeout_ms: { type: "integer", description: "Timeout in ms (default 30000, max 600000)" },
     },
     required: ["command"],
   },
   execute: async (args, ctx) => {
     try {
+      // openCode-style guardrails: refuse commands that target other processes
+      // or the system itself rather than the working tree.
+      const cmd = String(args.command).trim();
+      // openCode-style banned-command guardrail: commands that target other
+      // processes or the system itself rather than the working tree.
+      const bannedRegex = new RegExp("(^|&&|;|[\\]|[(])\\s*(kill|killall|nohup|nice\\s+-|time\\s+|timeout\\s+|mkfs|fdisk|parted|dd\\s+if=|shutdown|reboot|halt|poweroff|init\\s+0|chmod\\s+-R\\s+/|chown\\s+-R\\s+/|rm\\s+-rf\\s+/|:>)", "i");
+      if (bannedRegex.test(cmd)) {
+        return { content: "Refusing to execute: this command targets other processes or the system. Use commands that operate on your working tree only.", isError: true };
+      }
       const { execFile } = await import("node:child_process");
+      // Cap per-call timeout at 10 minutes (openCode max 600000ms).
+      const timeout = Math.min(Math.max(Number(args.timeout_ms) || 30_000, 1000), 600_000);
       const result = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-        execFile("sh", ["-c", String(args.command)], { timeout: Number(args.timeout_ms) || 30_000, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+        execFile("sh", ["-c", cmd], { timeout, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
           if (err && !stdout && !stderr) return reject(err);
           resolve({ stdout: String(stdout), stderr: String(stderr) });
         });
       });
+      // openCode-style truncation: keep head + tail halves at MaxOutputLength.
       const out = [result.stdout, result.stderr].filter(Boolean).join("\n--- stderr ---\n");
-      return { content: out.slice(0, 40_000) || "(command produced no output)" };
+      return { content: truncateResult(out) || "(command produced no output)" };
     } catch (err) {
       return { content: `Shell error: ${(err as Error).message}`, isError: true };
     }

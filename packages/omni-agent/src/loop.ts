@@ -3,7 +3,7 @@ import { AgentEvents } from "./events.js";
 import { HookRegistry } from "./hooks.js";
 import { gatherAdvisory } from "./moa.js";
 import { PermissionService } from "./permission.js";
-import { ProviderClientImpl } from "./providers/client.js";
+import { ProviderClientImpl, truncateResult } from "./providers/client.js";
 import { getProfile, parseModelRef } from "./providers/registry.js";
 import { buildSubagentConfig, buildSubagentPrompt, type ResolvedSubagent, type SubagentDef } from "./subagent.js";
 import { compact, DEFAULT_MAX_CONTEXT_TOKENS, estimateTokens } from "./compaction.js";
@@ -17,6 +17,7 @@ import type {
   ToolResult,
   ToolSpec,
 } from "./types.js";
+import { ContextWindowExceededError } from "./types.js";
 
 /**
  * The agent loop — fusing:
@@ -60,6 +61,7 @@ export class AgentLoop {
     let messages = [...history, { role: "user" as const, content: userMessage }];
     let iterations = 0;
     const maxIter = this.config.maxIterations ?? 50;
+    let contextRecovered = false; // at most one auto-compaction recovery per turn
     let model = this.config.model;
     let finishReason: "stop" | "tool_use" | "length" | "cancelled" | "error" | "guardrail_halt" = "stop";
 
@@ -90,7 +92,7 @@ export class AgentLoop {
           if (summary) this.deps.events.emit({ type: "compaction", sessionId, content: "Conversation context was summarized." });
         }
 
-        // ── LLM call with fallback chain ──
+        // ── LLM call with fallback chain (codex responses_retry) ──
         let choice: CompletionChoice;
         try {
           choice = await this.deps.buildClient(model).complete({
@@ -98,10 +100,24 @@ export class AgentLoop {
             messages,
             tools: toolsForCall,
             signal,
+            maxRetries: this.config.maxRetries,
             onDelta: (d) => this.deps.events.emit({ type: "content", sessionId, content: d }),
           });
         } catch (err) {
-          // Fallback to the next model in the chain (codex responses_retry).
+          // Codex `compact_model_fallback`: a context-window-exceeded error
+          // isn't fatal — compact once and retry on the SAME model (the
+          // error may be model-specific; switching models can hide the bug).
+          if (err instanceof ContextWindowExceededError && this.config.recoverContextExceeded !== false && !contextRecovered) {
+            contextRecovered = true;
+            this.deps.events.emit({ type: "error", sessionId, error: err as Error });
+            if (messages.length > 6) {
+              const { messages: compacted, summary } = await compact(messages, this.clientFor(model), model);
+              messages = compacted;
+              if (summary) this.deps.events.emit({ type: "compaction", sessionId, content: "Context window exceeded; conversation summarized and the request retried." });
+              continue; // retry the iteration with the compacted context
+            }
+          }
+          // Capacity/server errors after retries: walk the fallback chain.
           const fallback = this.config.fallbackModels?.find((m) => m !== model);
           if (fallback) {
             this.deps.events.emit({ type: "error", sessionId, error: err as Error });
@@ -188,7 +204,7 @@ export class AgentLoop {
             content = `Tool execution error: ${(err as Error).message}`;
             isError = true;
           }
-          const result: ToolResult = { tool_call_id: call.id, content, isError };
+          const result: ToolResult = { tool_call_id: call.id, content: truncateResult(content), isError };
           results.push(result);
           this.deps.events.emit({ type: "toolCallEnd", sessionId, toolCall: call, toolResult: result });
           await this.deps.hooks.runPostTool({ toolName: call.name, args: call.args, result });

@@ -202,6 +202,11 @@ export class OmniAgent {
     const baseUrl = this.config.baseUrl ?? undefined;
     return new ProviderClientImpl(profile, apiKey, baseUrl);
   }
+
+  /** Current retry budget exposed for hosts that build their own client. */
+  get maxRetries(): number {
+    return this.config.maxRetries ?? 3;
+  }
 }
 
 function apiKeyEnvFor(provider: string): string {

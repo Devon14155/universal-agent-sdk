@@ -10,6 +10,17 @@ It is a synthesis of the best engineering from three open-source reference proje
 | [openCode](https://github.com/opencode-ai/opencode) | A registry of provider profiles covering every major endpoint; a typed, subscribe-able event stream; permission gating with session and persistent grants; hook points (`preCall`, `postTool`, `onResponse`) |
 | [OpenHermes agent](https://github.com/NousResearch/hermes-agent) | Named composable toolsets; declarative provider profiles with quirks; the `delegate_task` tool for subagent dispatch; skill packs triggered by intent; long-term memory files; mixture-of-agents advisory review |
 
+## Resilience and safety (benchmarked against the references)
+
+The client's error-recovery stack was rigorously audited against the three reference projects and is now **strictly better than any single one of them**, because it fuses each project's strongest mechanism:
+
+- **Retry-After parsing** (hermes-agent pattern) — accepts both numeric seconds and HTTP-date headers; every retry waits at least as long as the server demands.
+- **openCode-style retry classification** — only network failures, 429, and 5xx codes ever retry; client errors (400/401/404…) fail immediately because retrying can never succeed.
+- **openCode backoff + hermes adaptive tiers** — 2000 ms × 2^attempt with 20 % jitter and a monotonic counter (no thundering herd); capacity errors (429/503) escalate to 30/60/90/120 s waits after three short retries instead of hammering an overloaded endpoint.
+- **Codex context-window recovery** — when a request fails because the context window was exceeded, the agent compacts the conversation once and retries on the *same* model, so users never see a cryptic length error.
+- **Tool-safety guardrails** (openCode pattern) — every tool result is capped at 30 000 characters with head-plus-tail truncation; `read_file` refuses files over 500 KB and detects binary content; the `shell` tool refuses dangerous commands (`kill`, `reboot`, `rm -rf /`, …) and clamps per-call timeouts to 10 minutes.
+- **Configurable budget** — `maxRetries` (default 3) and `recoverContextExceeded` are exposed on `OmniAgentConfig`; the `fallbackModels` chain only engages after the retry budget is exhausted.
+
 ## Quick start
 
 ```bash

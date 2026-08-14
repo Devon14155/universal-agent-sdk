@@ -167,6 +167,17 @@ export interface CompletionChoice {
   usage: { promptTokens: number; completionTokens: number };
 }
 
+/** The request failed because the context window was exceeded (Codex CodexErrorDetails.ContextWindowExceeded). */
+export class ContextWindowExceededError extends Error {
+  isContextExceeded = true;
+}
+
+/** Hard cap on a single tool result injected into the context (openCode MaxOutputLength). */
+export const MAX_TOOL_RESULT_CHARS = 30_000;
+
+/** Hard cap on file reads in bytes (codex file-size limit). */
+export const MAX_READ_BYTES = 500 * 1024;
+
 export interface CompletionRequest {
   model: string;
   messages: ChatMessage[];
@@ -213,4 +224,8 @@ export interface OmniAgentConfig {
   moa?: { enabled?: boolean; models?: string[] };
   /** Abort the whole agent from outside. */
   signal?: AbortSignal;
+  /** Max retry attempts for transient provider errors (openCode maxRetries). Default 3. */
+  maxRetries?: number;
+  /** Auto-recover from context-window-exceeded errors by compacting once and retrying (Codex compact_model_fallback). Default true. */
+  recoverContextExceeded?: boolean;
 }
