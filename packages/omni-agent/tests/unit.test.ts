@@ -1393,6 +1393,7 @@ describe("plan mode (openCode)", () => {
 
 /* ───────────────────── v0.5.0: /loop + session commands ─────────────── */
 
+import { StateGraph, START, END, appendReducer, lastValueReducer, addReducer, interrupt, isInterrupt, applyWrites, llmNode, InMemoryCheckpointer } from "../src/graph.js";
 import { RecurringRunner, replySimilarity } from "../src/timer.js";
 import { OmniAgent } from "../src/agent.js";
 import * as fs from "fs/promises";
@@ -1559,5 +1560,355 @@ describe("OmniAgent session commands (/undo /steer /recurring)", () => {
     // No further cycles fire after stop.
     expect(events.length).toBe(last);
     expect(events.length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+/* ───────────────────── v0.6.0: LangGraph-grade StateGraph ────────────── */
+
+describe("v0.6.0 — StateGraph orchestration", () => {
+  describe("constants and reducers", () => {
+    it("START and END are reserved virtual nodes", () => {
+      expect(START).toBe("__start__");
+      expect(END).toBe("__end__");
+    });
+
+    it("appendReducer accumulates and lastValueReducer overwrites", () => {
+      type S = { msgs: string[]; last: string };
+      // appendReducer/lastValueReducer are reducers themselves (not factories).
+      const channels = { msgs: appendReducer, last: lastValueReducer } as never;
+      let base: S = { msgs: [], last: "" };
+      base = applyWrites(base, { msgs: ["a", "b"], last: "b" }, channels) as S;
+      expect(base).toEqual({ msgs: ["a", "b"], last: "b" });
+      base = applyWrites(base, { msgs: ["c"], last: "c" }, channels) as S;
+      expect(base).toEqual({ msgs: ["a", "b", "c"], last: "c" });
+    });
+
+    it("addReducer composes a custom reducer", () => {
+      // addReducer itself is a numeric-add reducer; chain it with a mapping to
+      // validate the contract (prev, update) => next.
+      expect(addReducer(1, 2)).toBe(3);
+      expect(addReducer(3, 4)).toBe(7);
+    });
+
+    it("applyWrites merges partial updates through reducers", () => {
+      type S = { out: string; n: number };
+      const channels = { n: addReducer } as never;
+      // No reducer for `out` → overwrite; reducer present for `n` → add.
+      expect(applyWrites<S>({ out: "", n: 0 }, { out: "hi", n: 5 }, channels)).toEqual({ out: "hi", n: 5 });
+      expect(applyWrites<S>({ out: "x", n: 5 }, { n: 3 }, channels)).toEqual({ out: "x", n: 8 });
+    });
+  });
+
+  describe("interrupt mechanics", () => {
+    it("interrupt() rejects with a graphInterrupt error", async () => {
+      await expect(interrupt("approve?", { value: { kind: "yes" } })).rejects.toThrow("approve?");
+      try {
+        await interrupt("approve?", { value: { kind: "yes" } });
+      } catch (err) {
+        expect(isInterrupt(err)).toBe(true);
+        expect((err as { kind: string }).kind).toBe("graphInterrupt");
+        expect((err as { value?: unknown }).value).toEqual({ kind: "yes" });
+      }
+    });
+
+    it("isInterrupt returns false for plain errors", () => {
+      expect(isInterrupt(new Error("boom"))).toBe(false);
+      expect(isInterrupt("string")).toBe(false);
+    });
+  });
+
+  describe("topology validation", () => {
+    it("rejects duplicate node names", () => {
+      const g = new StateGraph();
+      g.addNode("a", async () => ({}));
+      expect(() => g.addNode("a", async () => ({}))).toThrow("Duplicate graph node");
+    });
+
+    it("rejects reserved names START/END as nodes", () => {
+      const g = new StateGraph();
+      expect(() => g.addNode(START, async () => ({}))).toThrow();
+      expect(() => g.addNode(END, async () => ({}))).toThrow();
+    });
+
+    it("rejects edges from END and into START", () => {
+      const g = new StateGraph();
+      g.addNode("a", async () => ({}));
+      expect(() => g.addEdge(END, "a")).toThrow("Cannot add an edge from END");
+      expect(() => g.addEdge("a", START)).toThrow("Cannot add an edge to START");
+    });
+  });
+
+  describe("linear run with checkpointing", () => {
+    it("START→A→END applies writes, checkpoints, and terminates", async () => {
+      const checkpointer = new InMemoryCheckpointer();
+      const g = new StateGraph<{ log: string[] }>({ channels: { log: appendReducer } });
+      g.addNode("a", async () => ({ log: ["ran-a"] }));
+      g.addEdge(START, "a");
+      g.addEdge("a", END);
+      const graph = g.compile({ checkpointer });
+
+      const res = await graph.run({}, { threadId: "linear-1" });
+      expect(res.values).toEqual({ log: ["ran-a"] });
+      expect(res.next).toEqual([]);
+      expect(res.interrupted).toBe(false);
+      expect(res.checkpointId).toBeTruthy();
+      const history = await checkpointer.list("linear-1");
+      // input checkpoint + after node A
+      expect(history.length).toBe(2);
+      expect(history[0].source).toBe("loop");
+      expect(history[1].source).toBe("input");
+    });
+
+    it("multi-node chain accumulates through reducers", async () => {
+      type S = { items: number[] };
+      const g = new StateGraph<S>({ channels: { items: appendReducer } });
+      g.addNode("x", async () => ({ items: [1, 2] }));
+      g.addNode("y", async () => ({ items: [3] }));
+      g.addNode("z", async () => ({}));
+      g.addEdge(START, "x");
+      g.addEdge("x", "y");
+      g.addEdge("y", "z");
+      g.addEdge("z", END);
+      const res = await g.compile().run({}, { threadId: "chain-1" });
+      expect(res.values).toEqual({ items: [1, 2, 3] });
+      expect(res.next).toEqual([]);
+    });
+  });
+
+  describe("conditional edges", () => {
+    it("routes based on state and supports mapping", async () => {
+      type S = { mode: "fast" | "slow"; out: string };
+      const g = new StateGraph<S>();
+      g.addNode("decide", async () => ({ mode: "fast", out: "" }));
+      g.addNode("fast", async () => ({ out: "FAST" }));
+      g.addNode("slow", async () => ({ out: "SLOW" }));
+      g.addEdge(START, "decide");
+      g.addConditionalEdges("decide", (s) => s.mode, { fast: "fast", slow: "slow" });
+      g.addEdge("fast", END);
+      g.addEdge("slow", END);
+      const res = await g.compile().run({}, { threadId: "cond-1" });
+      expect(res.values).toEqual({ mode: "fast", out: "FAST" });
+      expect(res.next).toEqual([]);
+    });
+
+    it("conditional fn returning END ends the run", async () => {
+      type S = { stop: boolean };
+      const g = new StateGraph<S>();
+      g.addNode("check", async () => ({ stop: true }));
+      g.addEdge(START, "check");
+      g.addConditionalEdges("check", (s) => (s.stop ? END : "check"));
+      const res = await g.compile().run({}, { threadId: "cond-end" });
+      expect(res.next).toEqual([]);
+    });
+  });
+
+  describe("interrupt / HITL pause and resume", () => {
+    it("pauses the run and emits an interrupt event, then resumes", async () => {
+      type S = { approved: string; steps: string[] };
+      const g = new StateGraph<S>({ channels: { steps: appendReducer } });
+      g.addNode("ask", async () => {
+        await interrupt("Approve deployment?", { value: "deploy" });
+        return { steps: ["asked"] };
+      });
+      g.addNode("act", async (_s, ctx) => ({
+        steps: ["acted"],
+        approved: String(ctx.resumeValue ?? ""),
+      }));
+      g.addEdge(START, "ask");
+      g.addEdge("ask", "act");
+      g.addEdge("act", END);
+
+      const events: string[] = [];
+      const graph = g.compile({ emit: (e) => events.push(e.type as string) });
+      const paused = await graph.run({}, { threadId: "hitl-1" });
+      expect(paused.interrupted).toBe(true);
+      expect(paused.checkpointId).toBeTruthy();
+      // The run pauses AT the node that called interrupt() — its successor
+      // ("act") is still scheduled next for the resumed run.
+      expect(paused.next).toContain("ask");
+      expect(events).toContain("interrupt");
+
+      const resumed = await graph.resume({ threadId: "hitl-1" }, "approved!");
+      expect(resumed.interrupted).toBe(false);
+      // The paused "ask" node is not re-executed on resume (its interrupt()
+      // would re-fire); its successor "act" receives the host's answer via
+      // ctx.resumeValue.
+      expect(resumed.values).toEqual({ approved: "approved!", steps: ["acted"] });
+      expect(resumed.next).toEqual([]);
+    });
+
+    it("resume() with no pending interrupt throws (fail-fast, no silent state loss)", async () => {
+      const g = new StateGraph();
+      const graph = g.compile();
+      await expect(graph.resume({ threadId: "ghost" })).rejects.toThrow("no pending interrupt");
+    });
+
+    it("node error without interrupt throws through run()", async () => {
+      const g = new StateGraph();
+      g.addNode("boom", async () => { throw new Error("kaboom"); });
+      g.addEdge(START, "boom");
+      g.addEdge("boom", END);
+      await expect(g.compile().run({}, { threadId: "err-1" })).rejects.toThrow("kaboom");
+    });
+  });
+
+  describe("state inspection, mutation and time travel", () => {
+    it("getState returns latest values/next and history is newest-first", async () => {
+      type S = { n: number };
+      const g = new StateGraph<S>();
+      g.addNode("inc", async (s) => ({ n: (s.n ?? 0) + 1 }));
+      g.addEdge(START, "inc");
+      g.addEdge("inc", END);
+      const graph = g.compile();
+      await graph.run({ n: 0 }, { threadId: "st-1" });
+      const latest = await graph.getState("st-1");
+      expect(latest.values).toEqual({ n: 1 });
+      expect(latest.next).toEqual([]);
+      expect(latest.checkpointId).toBeTruthy();
+      const history = await graph.getStateHistory("st-1");
+      expect(history.length).toBe(2);
+      expect(history[0].id).toBe(latest.checkpointId);
+    });
+
+    it("updateState applies a partial update through reducers", async () => {
+      type S = { n: number; log: string[] };
+      const g = new StateGraph<S>({ channels: { log: appendReducer } });
+      const graph = g.compile();
+      await graph.run({}, { threadId: "upd-1" });
+      const before = await graph.getState("upd-1");
+      await graph.updateState({ threadId: "upd-1" }, { n: 42, log: ["manual"] } as Partial<S>);
+      const after = await graph.getState("upd-1");
+      expect(after.values.n).toBe(42);
+      const prevLog = Array.isArray(before.values.log) ? (before.values.log as string[]) : [];
+      expect((after.values.log as string[]).slice()).toEqual([...prevLog, "manual"]);
+      // updateState takes a fresh checkpoint.
+      expect(after.checkpointId).not.toBe(before.checkpointId);
+    });
+
+    it("run() with checkpointId replays from that checkpoint (time travel)", async () => {
+      type S = { n: number };
+      const g = new StateGraph<S>();
+      g.addNode("inc", async (s) => ({ n: (s.n ?? 0) + 1 }));
+      g.addEdge(START, "inc");
+      g.addEdge("inc", END);
+      const graph = g.compile();
+      const first = await graph.run({ n: 0 }, { threadId: "tt-1" });
+      expect(first.values.n).toBe(1);
+      const history = await graph.getStateHistory("tt-1");
+      const inputCp = history[history.length - 1]; // oldest = input checkpoint
+      // Time travel: restarting from the input checkpoint replays the chain
+      // from that checkpoint's stored state (the state snapshot travels with
+      // the checkpoint, matching LangGraph's replay semantics).
+      const again = await graph.run({}, { threadId: "tt-1", checkpointId: inputCp.id });
+      expect(again.values.n).toBe(1);
+    });
+  });
+
+  describe("maxSteps guardrail", () => {
+    it("terminates runs that exceed maxSteps and emits an error event", async () => {
+      const g = new StateGraph<{ n: number }>();
+      g.addNode("loop", async (s) => ({ n: (s.n ?? 0) + 1 }));
+      g.addEdge(START, "loop");
+      g.addEdge("loop", "loop");
+      const events: string[] = [];
+      const res = await g
+        .compile({ maxSteps: 5, emit: (e) => events.push(e.type as string) })
+        .run({ n: 0 }, { threadId: "max-1" });
+      expect(res.values.n).toBe(5);
+      expect(res.interrupted).toBe(false);
+      // Forced termination surfaces as an error event (graph halts).
+      expect(events).toContain("error");
+    });
+  });
+
+  describe("event emission", () => {
+    it("emits graphStep events for each executed node", async () => {
+      const g = new StateGraph<{ seen: string[] }>({ channels: { seen: appendReducer } });
+      g.addNode("a", async () => ({ seen: ["a"] }));
+      g.addNode("b", async () => ({ seen: ["b"] }));
+      g.addEdge(START, "a");
+      g.addEdge("a", "b");
+      g.addEdge("b", END);
+      const events: unknown[] = [];
+      await g.compile({ emit: (e) => events.push(e) }).run({}, { threadId: "ev-1" });
+      const steps = events.filter((e) => (e as { type: string }).type === "graphStep");
+      expect(steps).toHaveLength(2);
+      const nodes = steps.map((e) => (e as { graphStep: { node: string } }).graphStep.node);
+      expect(nodes).toEqual(["a", "b"]);
+    });
+  });
+
+  describe("llmNode", () => {
+    it("backs a node with agent.chatInThread and calls extract", async () => {
+      // Minimal OmniAgent stand-in: the compiled graph only needs chatInThread.
+      const agent = {
+        chatInThread: async (_id: string, prompt: string) => {
+          expect(prompt).toContain("translate");
+          return "translated-hello";
+        },
+      } as unknown as Awaited<ReturnType<typeof OmniAgent.create>>;
+
+      const extract = vi.fn((reply: string) => ({ output: reply.toUpperCase() }));
+      const node = llmNode<{ output: string }>(agent, "llm-1", "translate", extract);
+      const res = await node({ output: "" });
+      expect(res).toEqual({ output: "TRANSLATED-HELLO" });
+      expect(extract).toHaveBeenCalledWith("translated-hello", { output: "" });
+    });
+
+    it("integrates into a compiled graph run", async () => {
+      const agent = {
+        chatInThread: async () => "llm-answer",
+      } as unknown as Awaited<ReturnType<typeof OmniAgent.create>>;
+      type S = { output: string };
+      const g = new StateGraph<S>();
+      g.addNode("llm", llmNode(agent, "session", "answer"));
+      g.addEdge(START, "llm");
+      g.addEdge("llm", END);
+      const res = await g.compile().run({}, { threadId: "llm-g-1" });
+      expect(res.values).toEqual({ output: "llm-answer" });
+      expect(res.next).toEqual([]);
+    });
+  });
+
+  describe("InMemoryCheckpointer", () => {
+    it("put/get/list behave as a LangGraph InMemorySaver", async () => {
+      const cp = new InMemoryCheckpointer();
+      const a = {
+        id: "cp-a", parent: null, threadId: "t1", step: 1,
+        values: { x: 1 }, next: [], writes: {}, createdAt: Date.now(), source: "input",
+      } as never;
+      const b = {
+        id: "cp-b", parent: "cp-a", threadId: "t1", step: 2,
+        values: { x: 2 }, next: [], writes: {}, createdAt: Date.now() + 1, source: "loop",
+      } as never;
+      await cp.put(a);
+      await cp.put(b);
+      expect(await cp.get("t1")).toEqual(b);
+      expect(await cp.get("t1", "cp-a")).toEqual(a);
+      expect(await cp.get("t1", "missing")).toBeNull();
+      expect(await cp.get("other")).toBeNull();
+      const list = await cp.list("t1");
+      expect(list.map((c) => c.id)).toEqual(["cp-b", "cp-a"]);
+      expect(await cp.list("other")).toEqual([]);
+    });
+  });
+
+  describe("run cancellation", () => {
+    it("run() with AbortSignal aborts the run", async () => {
+      const g = new StateGraph();
+      // Multi-step graph: the runner checks the signal before each step, so
+      // a cycle guarantees a step boundary where abort takes effect.
+      g.addNode("a", async () => { await new Promise((r) => setTimeout(r, 5)); return {}; });
+      g.addNode("b", async () => { await new Promise((r) => setTimeout(r, 5)); return {}; });
+      g.addEdge(START, "a");
+      g.addEdge("a", "b");
+      g.addEdge("b", "a");
+      const ctrl = new AbortController();
+      setTimeout(() => ctrl.abort(), 8);
+      // The runner checks the signal before each step and throws on abort.
+      await expect(
+        g.compile({ maxSteps: 50 }).run({}, { threadId: "ab-1", signal: ctrl.signal }),
+      ).rejects.toThrow(/abort/i);
+    });
   });
 });

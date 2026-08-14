@@ -129,7 +129,9 @@ export type AgentEventType =
   | "usage" // per-call token usage
   | "checkpoint" // checkpoint taken
   | "plan" // openCode plan mode: plan proposal awaiting host approval
-  | "recurring"; // hermes /loop: a recurring run completed a cycle
+  | "recurring" // hermes /loop: a recurring run completed a cycle
+  | "graphStep" // LangGraph-style graph: a node completed
+  | "interrupt"; // graph paused for host inspection (HITL)
 
 /** Payload for a completed recurring-run cycle (hermes /loop). */
 export interface RecurringEvent {
@@ -190,6 +192,10 @@ export interface AgentEvent {
   checkpoint?: { id: string; label?: string; files: number };
   plan?: { proposal: string; sessionId: string };
   recurring?: { runId: string; cycle: number; reply: string; backedOff: boolean; nextIntervalMs: number };
+  /** LangGraph-style graph step: node completed with its partial state writes. */
+  graphStep?: { node: string; writes: Record<string, unknown>; step: number; next?: string[] };
+  /** LangGraph-style interrupt: the graph paused and awaits host inspection/resume. */
+  interrupt?: { message?: string; next: string[] };
   done?: boolean;
   finishReason?: "stop" | "tool_use" | "length" | "cancelled" | "error" | "guardrail_halt";
 }

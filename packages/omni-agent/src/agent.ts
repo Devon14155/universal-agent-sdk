@@ -216,6 +216,14 @@ export class OmniAgent {
   on(type: import("./types.js").AgentEventType, fn: (e: import("./types.js").AgentEvent) => void): () => void {
     return this.events.on(type, fn);
   }
+  /**
+   * Emit an event on the agent's typed event stream. Hosts and graph nodes
+   * surface progress through this same channel (graph step / interrupt events
+   * are emitted via it).
+   */
+  emit(e: import("./types.js").AgentEvent): void {
+    this.events.emit(e);
+  }
 
   hook(name: HookName, fn: Parameters<HookRegistry["on"]>[1]): () => void {
     return this.hooks.on(name, fn as never);

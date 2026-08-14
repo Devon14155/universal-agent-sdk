@@ -1,6 +1,6 @@
 {
   "name": "@omni/agent",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "A universal, bring-your-own-key agentic SDK fusing the best of OpenAI Codex CLI, openCode, and OpenHermes — embeddable in any app, with any model.",
   "type": "module",
   "main": "./dist/index.cjs",

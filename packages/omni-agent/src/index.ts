@@ -48,3 +48,30 @@ export { parsePatch } from "./tools/extended.js";
 // ── v0.5.0: hermes /loop + /steer + /undo as first-class SDK methods
 export { RecurringRunner, replySimilarity } from "./timer.js";
 export type { RecurringOptions, RecurringRun, RecurringEvent } from "./types.js";
+
+// ── v0.6.0: LangGraph-grade StateGraph orchestration (channels/reducers,
+//    conditional edges, interrupt/HITL, checkpointing, time travel, llm nodes)
+export {
+  StateGraph,
+  CompiledGraph,
+  START,
+  END,
+  appendReducer,
+  lastValueReducer,
+  addReducer,
+  interrupt,
+  isInterrupt,
+  applyWrites,
+  llmNode,
+  InMemoryCheckpointer,
+} from "./graph.js";
+export type { InterruptError } from "./graph.js";
+export type {
+  Reducer,
+  Channels,
+  GraphCheckpoint,
+  Checkpointer,
+  RunConfig,
+  GraphRunResult,
+  NodeFn,
+} from "./graph.js";

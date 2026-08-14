@@ -67,6 +67,30 @@ const agent = await OmniAgent.create({ model: "my-provider:custom-model", apiKey
 
 The SDK also loads a JSON or YAML config file (Codex/openCode/hermes pattern) with environment-variable key resolution: `await loadAgentFromConfig("./agent.json")` accepts `model`, `apiKeyEnv`, `maxIterations`, `checkpoints`, and `pluginsDirs`.
 
+## What's new in v0.6.0 — LangGraph-grade graph orchestration
+
+v0.6.0 adds a complete **`StateGraph` orchestration layer** — the missing piece from LangGraph, implemented with matching semantics and quality. Any app can now describe a governed workflow as a typed state machine and run it with checkpointing, human-in-the-loop pauses, and time travel, while still using the OmniAgent loop as a node inside the graph. The topology is declared with `addEdge` and `addConditionalEdges` over `START`/`END` virtual nodes, including LangGraph's `mapping` option for state-derived branch translation. State channels take optional **reducers** — `appendReducer` accumulates lists (LangGraph `operator.add`), `lastValueReducer` overwrites, and `addReducer` sums numerics — so every node's writes flow through deterministic accumulation. A node that calls `await interrupt("Approve?")` pauses the entire run; the host sees a typed `interrupt` event, may call `updateState` to inspect or amend state, then `resume(threadId, answer)` continues with the answer surfaced to downstream nodes via `ctx.resumeValue` — and checkpoints around the pause, so durable HITL survives process restarts through any `Checkpointer` implementation (`InMemoryCheckpointer` ships; LangGraph's `InMemorySaver` contract is matched with `put`/`get`/`list`). `getState`/`getStateHistory`/`updateState` give LangGraph's `get_state`/`get_state_history`/`update_state` verbatim, and passing a prior `checkpointId` to `run()` replays from that snapshot (time travel). A `maxSteps` guardrail (default 100) force-terminates cycles, `AbortSignal` support cancels runs between steps, and every node step emits a typed `graphStep` event on the same typed stream as all other agent events. The `llmNode(agent, session, prompt, extract?)` helper backs any graph node with an OmniAgent conversation loop. The test suite grew from 119 to 144 passing tests.
+
+```ts
+import { StateGraph, START, END, appendReducer, interrupt, llmNode } from "@omni/agent";
+
+type S = { messages: string[]; output: string };
+const g = new StateGraph<S>({ channels: { messages: appendReducer } });
+
+g.addNode("chat", llmNode(agent, "session", "Answer using the state."));
+g.addNode("decide", async (s) => {
+  const ok = await interrupt<string>("Use this answer?"); // pauses the run
+  return { output: ok ?? "no" };
+});
+g.addEdge(START, "chat");
+g.addConditionalEdges("chat", (s) => (s.messages.length > 3 ? "decide" : "chat"));
+g.addEdge("decide", END);
+
+const graph = g.compile({ maxSteps: 50 });
+const paused = await graph.run({ messages: [] }, { threadId: "t1" });
+const done = await graph.resume({ threadId: "t1" }, "yes");
+```
+
 ## What's new in v0.5.0 — hermes `/loop`, `/steer`, `/undo` as SDK methods
 
 v0.5.0 answers hermes's newest slash commands directly, as first-class typed API rather than CLI conventions. `agent.startRecurring(prompt, { intervalMs })` re-runs the prompt in the same thread on every cycle — the exact `/loop 5m <prompt>` behavior — and `startRecurring(prompt, { selfPace: true })` implements hermes's interval-less variant: the runner checks often at first, then backs off geometrically (1.5×) while the agent's replies stay unchanged, snapping back to the base cadence the moment output changes. Every cycle emits a typed `recurring` event (cycle number, reply, backoff state, next interval) on the same stream as every other agent event, so any host — CLI, web UI, messaging channel — renders loop status identically. Two companion session commands complete the set: `agent.undo(sessionId)` removes the last user/assistant exchange from a persisted thread (hermes `/undo`), and `agent.steer(sessionId, note)` injects a steering note that arrives as the next user message without interrupting a running turn (hermes `/steer`). The test suite grew from 106 to 119 passing tests.
