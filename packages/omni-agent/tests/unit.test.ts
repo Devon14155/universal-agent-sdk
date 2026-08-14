@@ -1161,3 +1161,232 @@ describe("SubagentDef.maxIterations", () => {
     expect(cfg.maxIterations).toBe(9);
   });
 });
+
+/* ═══════════════════ v0.4.0: round-3 capabilities ══════════════════ */
+
+describe("dangerous-pattern escalation (hermes DANGEROUS_PATTERNS)", () => {
+  it("escalates destructive shell commands from auto to ask", () => {
+    const ps = new PermissionService("auto");
+    const r = ps.request({ sessionId: "s", toolName: "shell", args: { command: "rm -rf /tmp/important" } });
+    expect(r.pending).toBe(true);
+    expect(r.requestId).not.toBeNull();
+    expect(r.escalationReason).toMatch(/deletion/);
+  });
+  it("escalates SQL DROP / DELETE without WHERE", () => {
+    const ps = new PermissionService("auto");
+    const d1 = ps.request({ sessionId: "s", toolName: "shell", args: { command: "echo DROP TABLE users" } });
+    expect(d1.pending).toBe(true);
+    const d2 = ps.request({ sessionId: "s", toolName: "shell", args: { command: "DELETE FROM t" } });
+    expect(d2.pending).toBe(true);
+    const d3 = ps.request({ sessionId: "s", toolName: "shell", args: { command: "DELETE FROM t WHERE id=1" } });
+    expect(d3.pending).toBe(false);
+    expect(d3.decision?.granted).toBe(true);
+  });
+  it("does not escalate safe commands", () => {
+    const ps = new PermissionService("auto");
+    const r = ps.request({ sessionId: "s", toolName: "shell", args: { command: "ls -la" } });
+    expect(r.pending).toBe(false);
+    expect(r.decision?.granted).toBe(true);
+  });
+  it("respects dangerousPatternEscalation=false", () => {
+    const ps = new PermissionService("auto", undefined, { dangerousPatternEscalation: false });
+    const r = ps.request({ sessionId: "s", toolName: "shell", args: { command: "rm -rf /" } });
+    expect(r.pending).toBe(false);
+    expect(r.decision?.granted).toBe(true);
+  });
+});
+
+describe("Codex-style approval policy patterns", () => {
+  it("denyPatterns refuse matching requests outright", () => {
+    const ps = new PermissionService("auto", undefined, {
+      tools: { shell: { denyPatterns: ["mkfs", "fdisk"] } },
+    });
+    const r = ps.request({ sessionId: "s", toolName: "shell", args: { command: "mkfs.ext4 /dev/sda" } });
+    expect(r.pending).toBe(false);
+    expect(r.decision?.granted).toBe(false);
+    expect(r.decision?.rationale).toMatch(/mkfs/);
+  });
+  it("allowPatterns override denial with matching args", () => {
+    const ps = new PermissionService("deny", undefined, {
+      tools: { shell: { denyPatterns: [".*"], allowPatterns: ["^ls"] } },
+    });
+    const allowed = ps.request({ sessionId: "s", toolName: "shell", args: { command: "ls -la" } });
+    expect(allowed.decision?.granted).toBe(true);
+    const blocked = ps.request({ sessionId: "s", toolName: "shell", args: { command: "rm x" } });
+    expect(blocked.decision?.granted).toBe(false);
+  });
+  it("setPolicy updates the policy at runtime (Codex approval-mode update)", () => {
+    const ps = new PermissionService("auto");
+    ps.setPolicy({ tools: { shell: { denyPatterns: ["reboot"] } } });
+    const r = ps.request({ sessionId: "s", toolName: "shell", args: { command: "reboot" } });
+    expect(r.decision?.granted).toBe(false);
+  });
+  it("per-tool level via policy tools config", () => {
+    const ps = new PermissionService("auto", undefined, { tools: { shell: { level: "deny" } } });
+    expect(ps.request({ sessionId: "s", toolName: "shell", args: { command: "echo hi" } }).decision?.granted).toBe(false);
+    expect(ps.request({ sessionId: "s", toolName: "read_file", args: { path: "a.txt" } }).decision?.granted).toBe(true);
+  });
+});
+
+describe("tool availability checks (hermes check_fn)", () => {
+  it("excludes unavailable tools from the available() set", () => {
+    const reg = new ToolRegistry();
+    const available = tool({ name: "good", description: "ok", parameters: { type: "object" }, execute: async () => ({ content: "x" }) });
+    const unavailable = tool({ name: "bad", description: "nope", parameters: { type: "object" }, execute: async () => ({ content: "x" }), availability: () => false });
+    const withReason = tool({ name: "why", description: "x", parameters: { type: "object" }, execute: async () => ({ content: "x" }), availability: () => "api key missing" });
+    const throwing = tool({ name: "err", description: "x", parameters: { type: "object" }, execute: async () => ({ content: "x" }), availability: () => { throw new Error("boom"); } });
+    reg.register(available);
+    reg.register(unavailable);
+    reg.register(withReason);
+    reg.register(throwing);
+    const names = reg.available().map((t) => t.spec.name);
+    expect(names).toEqual(["good"]);
+  });
+  it("loop schema only includes available tools", async () => {
+    const client: ProviderClient = { complete: async (req) => {
+      // The call should only list the available tool, never "bad".
+      expect(req.tools?.map((t) => t.name)).toEqual(["good"]);
+      return makeChoice({ content: "done" });
+    } };
+    const events = new AgentEvents();
+    const tools = new ToolRegistry();
+    const good = tool({ name: "good", description: "ok", parameters: { type: "object" }, execute: async () => ({ content: "x" }), sensitivity: "safe" });
+    const bad = tool({ name: "bad", description: "x", parameters: { type: "object" }, execute: async () => ({ content: "x" }), sensitivity: "safe", availability: () => false });
+    tools.register(good);
+    tools.register(bad);
+    toolset(tools, "t", ["good", "bad"]);
+    const loop = new AgentLoop(
+      { model: "openai:m", apiKey: "k", toolsets: ["t"] },
+      {
+        events,
+        hooks: new HookRegistry(),
+        tools,
+        permission: new PermissionService("auto"),
+        waitElicitation: async () => "y",
+        resolveSubagent: () => undefined,
+        memoryGet: () => "",
+        skillContext: () => "",
+        buildClient: () => client as never,
+      },
+    );
+    const { final } = await loop.run("go", []);
+    expect(final).toBe("done");
+  });
+});
+
+describe("cross-session thread search (hermes session_search)", () => {
+  it("finds matching messages across threads", async () => {
+    const dir = "/tmp/omni-search-" + process.pid;
+    const store = new ThreadStore(dir);
+    await store.save("a", [{ role: "user", content: "budget for the q4 launch is 50k" }, { role: "assistant", content: "Got it." }]);
+    await store.save("b", [{ role: "user", content: "something unrelated here" }]);
+    const results = await store.search("budget q4 launch");
+    expect(results.map((r) => r.id)).toEqual(["a"]);
+    expect(results[0]!.matches).toBe(1);
+    expect(results[0]!.snippet).toContain("budget for the q4 launch");
+    // cleanup
+    const fs = await import("node:fs/promises");
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  it("returns empty for no matches and empty queries", async () => {
+    const dir = "/tmp/omni-search2-" + process.pid;
+    const store = new ThreadStore(dir);
+    await store.save("a", [{ role: "user", content: "hello world" }]);
+    expect(await store.search("zzz not present")).toEqual([]);
+    expect(await store.search("")).toEqual([]);
+    const fs = await import("node:fs/promises");
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+});
+
+describe("plan mode (openCode)", () => {
+  it("blocks all action tools until the plan is approved", async () => {
+    let call = 0;
+    let messagesHint = "";
+    const client: ProviderClient = {
+      complete: async (req) => {
+        call++;
+        // Call 1: planning-only schema (only `plan` visible)
+        if (call === 1) {
+          expect(req.tools?.map((t) => t.name)).toEqual(["plan"]);
+          return makeChoice({ toolCalls: [{ id: "p1", name: "plan", args: { plan: "1. research\n2. write\n3. verify" } }] });
+        }
+        // Call 2: full toolset after approval — loop injected an execute hint
+        if (call === 2) {
+          expect(req.tools?.map((t) => t.name)).not.toContain("plan");
+          const last = [...req.messages].reverse().find((m) => m.role === "user");
+          messagesHint = last?.content ?? "";
+          expect(messagesHint).toContain("Execute it now");
+          return makeChoice({ content: "Plan executed." });
+        }
+        return makeChoice({ content: "extra" });
+      },
+    };
+    const events = new AgentEvents();
+    const tools = new ToolRegistry();
+    const calc = tool({ name: "calculate", description: "math", parameters: { type: "object" }, execute: async () => ({ content: "2" }), sensitivity: "safe" });
+    tools.register(calc);
+    toolset(tools, "t", ["calculate"]);
+    const loop = new AgentLoop(
+      { model: "openai:m", apiKey: "k", toolsets: ["t"], mode: "plan" },
+      {
+        events,
+        hooks: new HookRegistry(),
+        tools,
+        permission: new PermissionService("auto"),
+        waitElicitation: async (_sid, q) => {
+          if (q.includes("Approve")) return "yes";
+          return "ok";
+        },
+        resolveSubagent: () => undefined,
+        memoryGet: () => "",
+        skillContext: () => "",
+        buildClient: () => client as never,
+      },
+    );
+    const planEvents: string[] = [];
+    events.on("plan", (e) => planEvents.push(e.plan?.proposal ?? ""));
+    const { final } = await loop.run("build it", []);
+    expect(call).toBe(2);
+    expect(planEvents.length).toBe(1);
+    expect(planEvents[0]).toContain("research");
+    expect(final).toBe("Plan executed.");
+  });
+  it("re-prompts the model when the plan is rejected", async () => {
+    let call = 0;
+    const client: ProviderClient = {
+      complete: async (req) => {
+        call++;
+        if (call === 1) return makeChoice({ toolCalls: [{ id: "p1", name: "plan", args: { plan: "bad plan" } }] });
+        // After rejection, model gets a second chance with the plan tool only
+        if (call === 2) {
+          expect(req.tools?.map((t) => t.name)).toEqual(["plan"]);
+          return makeChoice({ toolCalls: [{ id: "p2", name: "plan", args: { plan: "good plan" } }] });
+        }
+        return makeChoice({ content: "final" });
+      },
+    };
+    const answers = ["no, too risky", "yes"];
+    const events = new AgentEvents();
+    const tools = new ToolRegistry();
+    tools.register(tool({ name: "calc", description: "x", parameters: { type: "object" }, execute: async () => ({ content: "1" }), sensitivity: "safe" }));
+    toolset(tools, "t", ["calc"]);
+    const loop = new AgentLoop(
+      { model: "openai:m", apiKey: "k", toolsets: ["t"], mode: "plan" },
+      {
+        events,
+        hooks: new HookRegistry(),
+        tools,
+        permission: new PermissionService("auto"),
+        waitElicitation: async () => answers.shift() ?? "yes",
+        resolveSubagent: () => undefined,
+        memoryGet: () => "",
+        skillContext: () => "",
+        buildClient: () => client as never,
+      },
+    );
+    const { final } = await loop.run("go", []);
+    expect(call).toBe(3);
+    expect(final).toBe("final");
+  });
+});

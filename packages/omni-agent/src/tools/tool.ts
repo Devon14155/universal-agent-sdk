@@ -24,6 +24,8 @@ export function tool(opts: {
   defer?: boolean;
   exposeToSubagents?: boolean;
   sensitivity?: ToolSpec["sensitivity"];
+  /** hermes check_fn: runtime availability predicate. */
+  availability?: ToolSpec["availability"];
 }): Tool {
   const spec: ToolSpec = {
     name: opts.name,
@@ -32,6 +34,7 @@ export function tool(opts: {
     defer: opts.defer,
     exposeToSubagents: opts.exposeToSubagents ?? true,
     sensitivity: opts.sensitivity ?? "safe",
+    ...(opts.availability ? { availability: opts.availability } : {}),
   };
   const t: Tool = { spec, execute: async (args, ctx) => opts.execute(args, ctx) };
   return t;

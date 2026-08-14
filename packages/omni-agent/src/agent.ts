@@ -11,7 +11,7 @@ import { CheckpointStore } from "./checkpoint.js";
 import { SubagentRegistry } from "./subagent.js";
 import { ThreadStore } from "./thread.js";
 import { TodoStore } from "./todo.js";
-import { ToolRegistry, registerUniversalTools, registerCodeTools, applyPatchTool, webFetchTool, makeVerifyTaskTool, makeCheckpointTool } from "./tools/registry.js";
+import { ToolRegistry, registerUniversalTools, registerCodeTools, applyPatchTool, webFetchTool, makeVerifyTaskTool, makeCheckpointTool, sessionSearchTool } from "./tools/registry.js";
 import { toolset, attachTodoStore, attachShellConfig } from "./tools/tool.js";
 import { discoverInstructions } from "./instructions.js";
 import { loadPlugins } from "./plugins.js";
@@ -81,7 +81,7 @@ export class OmniAgent {
 
     // Toolsets — hermes-style named bundles with composition.
     toolset(this.tools, "universal", [
-      "todo", "clarify", "memory", "read_file", "write_file",
+      "todo", "clarify", "memory", "session_search", "read_file", "write_file",
       "web_search", "calculate", "delegate_task",
     ], { description: "Universal general-assistant bundle (no coding tools).", compose: ["research", "files"] });
     toolset(this.tools, "research", ["web_search", "todo", "calculate"], { description: "Web research and verification tools." });
@@ -93,6 +93,7 @@ export class OmniAgent {
     // (openCode), verification (hermes), and checkpoint inspection.
     this.tools.register(applyPatchTool);
     this.tools.register(webFetchTool);
+    this.tools.register(sessionSearchTool);
     if (this.config.verifier) this.tools.register(makeVerifyTaskTool(this.config.verifier));
     if (this.checkpointStore) this.tools.register(makeCheckpointTool(this.checkpointStore));
 
@@ -168,6 +169,16 @@ export class OmniAgent {
   /** Access the checkpoint store for the loop's pre-mutation snapshots. */
   getCheckpointStore(): CheckpointStore | undefined {
     return this.checkpointStore;
+  }
+
+  /** Access the thread store used for persistence and cross-session search. */
+  getThreadStore(): ThreadStore {
+    return this.threads;
+  }
+
+  /** Set the approval policy at runtime (Codex approval-mode update). */
+  setApprovalPolicy(policy: import("./permission.js").ApprovalPolicy): void {
+    this.permission.setPolicy(policy);
   }
 
   /* ──────────────────────────── Registration ────────────────────────── */
@@ -276,6 +287,7 @@ export class OmniAgent {
       resolveSubagent: (name) => this.subagents.resolve(name, this.enabledToolNames()),
       todoStore: this.todoStore,
       checkpointStore: this.checkpointStore,
+      threadStore: this.threads,
       memoryGet: () => this.memoryStore?.all() ?? "",
       skillContext: (t) => this.skills!.buildContext(t) + (moaContext ? `\n\n${moaContext}` : ""),
       buildClient: (model) => this.buildClient(model),

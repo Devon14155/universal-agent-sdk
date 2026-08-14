@@ -1,9 +1,11 @@
 {
   "name": "universal-agent-sdk",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "private": true,
   "description": "A universal, bring-your-own-key agentic SDK — @omni/agent",
-  "workspaces": ["packages/*"],
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
     "build": "pnpm --filter @omni/agent run build",
     "build:browser": "pnpm --filter @omni/agent run build:browser",

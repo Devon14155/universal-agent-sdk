@@ -11,15 +11,25 @@ import { type TodoStore } from "./todo.js";
 import { type CheckpointStore } from "./checkpoint.js";
 import { ToolRegistry } from "./tools/registry.js";
 import { resolveToolsets } from "./tools/tool.js";
-import type {
-  ChatMessage,
-  CompletionChoice,
-  OmniAgentConfig,
-  Tool,
-  ToolResult,
-  ToolSpec,
-} from "./types.js";
+import type { ChatMessage, CompletionChoice, OmniAgentConfig, ToolCall, ToolResult, ToolSpec } from "./types.js";
 import { ContextWindowExceededError } from "./types.js";
+
+/**
+ * openCode plan mode — the only tool exposed before the host approves a
+ * plan. The proposal is intercepted and never executed as a real tool.
+ */
+const PLAN_TOOL_SPEC: ToolSpec = {
+  name: "plan",
+  description: "Propose a detailed plan of action for the goal. The plan is reviewed and approved (or rejected) by the user before any real tools become available. Provide `plan` as a concrete numbered outline.",
+  parameters: {
+    type: "object",
+    properties: {
+      plan: { type: "string", description: "The proposed plan — a concrete numbered outline with the key steps" },
+      reasoning: { type: "string", description: "Brief reasoning for why this plan will work" },
+    },
+    required: ["plan"],
+  },
+};
 
 /**
  * The agent loop — fusing:
@@ -44,6 +54,8 @@ export interface LoopDeps {
   buildClient: (model: string) => ProviderClientImpl;
   todoStore?: TodoStore;
   checkpointStore?: CheckpointStore;
+  /** hermes session_search: cross-session recall over past threads. */
+  threadStore?: import("./thread.js").ThreadStore;
 }
 
 export class AgentLoop {
@@ -63,6 +75,10 @@ export class AgentLoop {
 
     const toolNames = this.enabledToolNames();
     let messages = [...history, { role: "user" as const, content: userMessage }];
+    // openCode plan mode: until the host approves the plan, the model only
+    // sees the `plan` tool — no action tools are exposed before approval.
+    const planMode = this.config.mode === "plan";
+    let planApproved = !planMode;
     let iterations = 0;
     const maxIter = this.config.maxIterations ?? 50;
     let contextRecovered = false; // at most one auto-compaction recovery per turn
@@ -77,7 +93,8 @@ export class AgentLoop {
         }
 
         // ── Pre-call hook + skill context injection ──
-        let toolsForCall = this.toolSpecsFor(toolNames);
+        // openCode plan mode: plan-only schema until the host approves.
+        let toolsForCall = planApproved ? this.toolSpecsFor(toolNames) : [PLAN_TOOL_SPEC];
         const skillCtx = this.deps.skillContext?.(messages.slice(-3).map((m) => m.content ?? "").join(" ")) ?? "";
         if (skillCtx) messages[messages.length - 1] = { ...messages[messages.length - 1]!, content: (messages[messages.length - 1]?.content ?? "") + skillCtx };
         if (this.deps.memoryGet) {
@@ -178,6 +195,32 @@ export class AgentLoop {
             continue;
           }
 
+          // hermes session_search — intercepted at the agent level like
+          // todo/memory (it needs cross-session state the tool can't hold).
+          if (call.name === "session_search" && this.deps.threadStore) {
+            const hits = await this.deps.threadStore.search(String(call.args.query ?? ""), { limit: Number(call.args.limit) || undefined });
+            results.push({ tool_call_id: call.id, content: hits.length ? JSON.stringify(hits, null, 1) : "No past sessions match that query." });
+            continue;
+          }
+
+          // openCode plan mode: intercept the `plan` tool call — emit the
+          // proposal and pause until the host approves or rejects it.
+          if (call.name === "plan" && planMode && !planApproved) {
+            const proposal = String(call.args.plan ?? "").trim();
+            this.deps.events.emit({ type: "plan", sessionId, plan: { proposal, sessionId } });
+            this.deps.events.emit({ type: "elicitation", sessionId, question: "Approve this plan? (answer yes/no)" });
+            const answer = await this.deps.waitElicitation(sessionId, "Approve this plan?");
+            if (/^(yes|y|approve|approved|go)$/i.test(String(answer).trim())) {
+              planApproved = true;
+              results.push({ tool_call_id: call.id, content: "Plan approved. You may now proceed with the full toolset." });
+              // Inject a hint message so the model executes the approved plan.
+              messages.push({ role: "user", content: `The plan was approved. Execute it now: ${proposal}` });
+            } else {
+              results.push({ tool_call_id: call.id, content: `Plan not approved — the host responded: ${answer}. Revise the plan.`, isError: true });
+            }
+            continue;
+          }
+
           // ── Permission gate (openCode) ──
           const tool = this.deps.tools.get(call.name);
           const decision = this.deps.permission.request({
@@ -187,6 +230,9 @@ export class AgentLoop {
             description: tool?.spec.description ?? "",
           });
           if (decision.pending && decision.requestId) {
+            // hermes dangerous-pattern escalation: tell the host WHY this
+            // ask surfaced (a destructive command escaped auto-approve).
+            if (decision.escalationReason) this.deps.events.emit({ type: "elicitation", sessionId, question: `Dangerous command — ${decision.escalationReason}. Approve?` });
             const d = await this.deps.permission.awaitDecision(decision.requestId);
             if (!d.granted) {
               results.push({ tool_call_id: call.id, content: d.rationale ?? "Permission denied.", isError: true });
@@ -280,7 +326,24 @@ export class AgentLoop {
   }
 
   private toolSpecsFor(names: string[]): ToolSpec[] {
-    return names.map((n) => this.deps.tools.get(n)?.spec).filter((s): s is ToolSpec => !!s);
+    // hermes check_fn: exclude tools unavailable in the current environment
+    // so the model only sees tools it can actually call this turn.
+    const specs: ToolSpec[] = [];
+    for (const n of names) {
+      const t = this.deps.tools.get(n);
+      if (!t) continue;
+      // hermes check_fn: exclude tools unavailable this turn.
+      const check = t.spec.availability;
+      if (check) {
+        try {
+          if (check() !== true) continue;
+        } catch {
+          continue;
+        }
+      }
+      specs.push(t.spec);
+    }
+    return specs;
   }
 
   private subagentNames(): string {

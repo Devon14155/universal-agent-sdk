@@ -61,6 +61,13 @@ export interface ToolSpec {
   exposeToSubagents?: boolean;
   /** Safety level used by guardrails and permission policies. */
   sensitivity?: "safe" | "read" | "write" | "exec";
+  /**
+   * hermes check_fn: runtime availability predicate. Return true for
+   * available; false or a string reason excludes the tool from the model's
+   * schema for that call, so the model never hallucinates tools that cannot
+   * run (missing API key, missing binary, unconfigured backend).
+   */
+  availability?: () => boolean | string;
 }
 
 export interface ToolExecution {
@@ -120,7 +127,8 @@ export type AgentEventType =
   | "compaction" // context was summarized
   | "delegateStart" | "delegateEnd"
   | "usage" // per-call token usage
-  | "checkpoint"; // checkpoint taken
+  | "checkpoint" // checkpoint taken
+  | "plan"; // openCode plan mode: plan proposal awaiting host approval
 
 export interface AgentEvent {
   type: AgentEventType;
@@ -132,6 +140,7 @@ export interface AgentEvent {
   question?: string; // elicitation prompt
   usage?: { promptTokens: number; completionTokens: number; model: string };
   checkpoint?: { id: string; label?: string; files: number };
+  plan?: { proposal: string; sessionId: string };
   done?: boolean;
   finishReason?: "stop" | "tool_use" | "length" | "cancelled" | "error" | "guardrail_halt";
 }
@@ -247,6 +256,12 @@ export interface OmniAgentConfig {
   todo?: { enabled?: boolean; persistPath?: string };
   /** Max retry attempts for transient provider errors (openCode maxRetries). Default 3. */
   maxRetries?: number;
+  /**
+   * openCode plan mode: "plan" — the agent first proposes a plan and pauses
+   * for host approval (via the `plan` event / answerElicitation) before
+   * executing; "chat" — normal agentic loop. Default "chat".
+   */
+  mode?: "chat" | "plan";
   /** Auto-recover from context-window-exceeded errors by compacting once and retrying (Codex compact_model_fallback). Default true. */
   recoverContextExceeded?: boolean;
 }

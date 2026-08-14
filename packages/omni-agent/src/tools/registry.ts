@@ -26,6 +26,30 @@ export class ToolRegistry {
   all(): Map<string, Tool> {
     return this.tools;
   }
+
+  /**
+   * hermes check_fn filtering: tools whose availability() returns false (or
+   * a failure reason) are excluded from the model-facing schema for this
+   * call. Exceptions inside the predicate are treated as unavailable.
+   */
+  available(): Tool[] {
+    const out: Tool[] = [];
+    for (const t of this.tools.values()) {
+      const check = t.spec.availability;
+      if (!check) {
+        out.push(t);
+        continue;
+      }
+      try {
+        const result = check();
+        if (result === true) out.push(t);
+        // false or a string reason → exclude
+      } catch {
+        // predicate failure → exclude (fail-safe)
+      }
+    }
+    return out;
+  }
 }
 
 /* ─────────────────────────── Builtin tools ────────────────────────────── */
@@ -305,6 +329,26 @@ export const shellTool = tool({
 });
 
 export { applyPatchTool, webFetchTool, makeVerifyTaskTool, makeCheckpointTool } from "./extended.js";
+
+/**
+ * session_search — hermes cross-session recall (agent-loop intercepted).
+ * Registered for schema purposes; actual execution is handled by the loop
+ * because it needs access to the thread store (like todo/memory).
+ */
+export const sessionSearchTool = tool({
+  name: "session_search",
+  description: "Search past conversations and sessions for previously discussed information. Use when the user references something from an earlier session or you need facts only found in history. Requires the host to enable thread persistence.",
+  sensitivity: "read",
+  parameters: {
+    type: "object",
+    properties: {
+      query: { type: "string", description: "Search query — all words must appear in a past message" },
+      limit: { type: "integer", description: "Max results (default 20)" },
+    },
+    required: ["query"],
+  },
+  execute: async () => ({ content: "session_search is handled by the agent loop; enable thread persistence to use it.", isError: true }),
+});
 
 export const codeExecTool = tool({
   name: "execute_code",
