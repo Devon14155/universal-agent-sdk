@@ -243,6 +243,8 @@ export interface OmniAgentConfig {
   verifier?: (output: string, task: string) => Promise<{ passed: boolean; feedback?: string }>;
   /** Shell configuration for the shell tool (openCode ShellConfig). */
   shellConfig?: { path?: string; args?: string[] };
+  /** Agent-side persistent todo list (hermes TodoStore). Enabled by default; survives compaction via re-injection. */
+  todo?: { enabled?: boolean; persistPath?: string };
   /** Max retry attempts for transient provider errors (openCode maxRetries). Default 3. */
   maxRetries?: number;
   /** Auto-recover from context-window-exceeded errors by compacting once and retrying (Codex compact_model_fallback). Default true. */

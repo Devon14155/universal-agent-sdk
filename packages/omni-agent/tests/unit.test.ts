@@ -996,6 +996,18 @@ describe("loadAgentFromConfig", () => {
     await expect(loadAgentFromConfig(file)).rejects.toThrow(/model/);
     await fs.rm(file, { force: true });
   });
+  it("propagates the v0.3.0 discovery/todo fields into the config", async () => {
+    const fs = await import("node:fs/promises");
+    await fs.writeFile(
+      file,
+      JSON.stringify({ model: "openai:gpt-5", discoverInstructions: false, instructionsPaths: ["/x"], todo: { enabled: true, persistPath: "/t/todos.json" } }),
+    );
+    const cfg = await loadAgentFromConfig(file);
+    expect(cfg.discoverInstructions).toBe(false);
+    expect(cfg.instructionsPaths).toEqual(["/x"]);
+    expect(cfg.todo).toEqual({ enabled: true, persistPath: "/t/todos.json" });
+    await fs.rm(file, { force: true });
+  });
   it("resolveApiKey prefers apiKeyEnv", () => {
     process.env.OMNI_K2 = "env-key";
     expect(resolveApiKey({ model: "a", apiKey: "file-key", apiKeyEnv: "OMNI_K2" }).apiKey).toBe("env-key");

@@ -106,21 +106,27 @@ export class OmniAgent {
 
   /** Full async bootstrap: todo store, checkpoints, instructions, plugins. */
   private async bootstrap(): Promise<void> {
-    this.bootstrapTools();
-    this.setupTodoStore();
+    // State stores first: bootstrapTools() registers the checkpoint and todo
+    // tool wiring, so the stores must exist before registration runs.
     this.setupCheckpoints();
+    this.setupTodoStore();
+    this.bootstrapTools();
     await this.loadInstructions();
     await this.loadPlugins();
   }
 
   private setupTodoStore(): void {
     // Persistent todo store (hermes TodoStore): survives compaction because
-    // the loop re-injects the preserved list under a stable header.
-    if (this.config.memory?.enabled !== false) {
-      this.todoStore = new TodoStore({ persistPath: this.config.memory?.path ? this.config.memory.path.replace(/\.(json|md)$/, "") + ".todos.json" : undefined });
-      const todo = this.tools.get("todo");
-      if (todo) attachTodoStore(todo, this.todoStore);
-    }
+    // the loop re-injects the preserved list under a stable header. Independent
+    // of the memory tool — a host can disable long-term memory and still keep
+    // per-session todo tracking (or disable todos explicitly).
+    if (this.config.todo?.enabled === false) return;
+    const persistPath =
+      this.config.todo?.persistPath ??
+      (this.config.memory?.enabled !== false && this.config.memory?.path ? this.config.memory.path.replace(/\.(json|md)$/, "") + ".todos.json" : undefined);
+    this.todoStore = new TodoStore({ persistPath });
+    const todo = this.tools.get("todo");
+    if (todo) attachTodoStore(todo, this.todoStore);
   }
 
   private setupCheckpoints(): void {

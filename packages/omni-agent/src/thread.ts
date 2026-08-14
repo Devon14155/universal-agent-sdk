@@ -3,8 +3,10 @@ import type { ChatMessage } from "./types.js";
 
 /**
  * Threads — codex-style persisted conversations (sessions under ~/.codex).
- * Each thread keeps its message history on disk and auto-summarizes old
- * turns when restored past the keep-limit. Node-only; skipped in browsers.
+ * Each thread keeps its message history on disk (trimmed to the last 200
+ * messages on save to bound file size) and is reloaded verbatim on restore;
+ * long-turn summarization happens in the loop's context compaction instead.
+ * Node-only; skipped in browsers.
  */
 
 export class ThreadStore {

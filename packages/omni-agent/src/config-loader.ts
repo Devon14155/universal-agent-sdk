@@ -27,6 +27,9 @@ export interface AgentConfigFile {
   checkpoints?: { enabled?: boolean; dir?: string; maxAgeHours?: number };
   pluginsDirs?: string[];
   shellConfig?: { path?: string; args?: string[] };
+  discoverInstructions?: boolean;
+  instructionsPaths?: string[];
+  todo?: { enabled?: boolean; persistPath?: string };
 }
 
 export function resolveApiKey(file: AgentConfigFile): { apiKey?: string; fromEnv: string | null } {
@@ -86,6 +89,9 @@ export async function loadAgentFromConfig(path: string): Promise<OmniAgentConfig
     ...(parsed.checkpoints ? { checkpoints: parsed.checkpoints } : {}),
     ...(parsed.pluginsDirs ? { pluginsDirs: parsed.pluginsDirs } : {}),
     ...(parsed.shellConfig ? { shellConfig: parsed.shellConfig } : {}),
+    ...(parsed.discoverInstructions !== undefined ? { discoverInstructions: parsed.discoverInstructions } : {}),
+    ...(parsed.instructionsPaths ? { instructionsPaths: parsed.instructionsPaths } : {}),
+    ...(parsed.todo ? { todo: parsed.todo } : {}),
   };
   void fromEnv;
   return config;
