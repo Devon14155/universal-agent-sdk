@@ -24,6 +24,8 @@ export interface SubagentDef {
   blockTools?: string[];
   /** Optional dedicated model, e.g. "openrouter:nousresearch/hermes-3.5:free". */
   model?: string;
+  /** Max reasoning iterations for this subagent (caps budget vs the parent's). */
+  maxIterations?: number;
 }
 
 export interface ResolvedSubagent {
@@ -83,6 +85,7 @@ export function buildSubagentConfig(parent: OmniAgentConfig, sub: SubagentDef): 
     toolsets: sub.toolsets ?? parent.toolsets,
     moa: undefined, // no advisory fan-out inside subagents
     signal: parent.signal,
+    ...(sub.maxIterations != null ? { maxIterations: sub.maxIterations } : {}),
   };
 }
 

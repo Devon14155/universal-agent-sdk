@@ -1,6 +1,6 @@
-# Gap Analysis — @omni/agent v0.2.0 vs Codex CLI, openCode, OpenHermes agent
+# Gap Analysis — @omni/agent v0.3.0 vs Codex CLI, openCode, OpenHermes agent
 
-A rigorous feature-by-feature comparison of the universal agent SDK against the three reference projects it distills: [openai/codex](https://github.com/openai/codex), [opencode-ai/opencode](https://github.com/opencode-ai/opencode), and [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent). The governing rule was strict: **omni must match or exceed the reference quality in every aspect**. Every gap identified in the baseline (v0.1.0) has been closed in v0.2.0, and in several dimensions — most notably error resilience — omni now exceeds all three references simultaneously by fusing their best individual mechanisms.
+A rigorous feature-by-feature comparison of the universal agent SDK against the three reference projects it distills: [openai/codex](https://github.com/openai/codex), [opencode-ai/opencode](https://github.com/opencode-ai/opencode), and [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent). The governing rule was strict: **omni must match or exceed the reference quality in every aspect**. Every gap identified in the baseline (v0.1.0) has been closed in v0.2.0, and every gap from the v0.2.0 audit was closed in v0.3.0, and in several dimensions — most notably error resilience — omni now exceeds all three references simultaneously by fusing their best individual mechanisms.
 
 ## 1. Error resilience and fallback (the user's explicit example)
 
@@ -58,10 +58,25 @@ Codex spawns subagents with blocked-tool inheritance; hermes provides `delegate_
 
 openCode's multi-provider registry is matched and extended: omni ships declarative profiles for OpenAI, Anthropic, OpenRouter, Groq, xAI, Fireworks, Ollama, LM Studio, and any fully custom endpoint, with per-provider quirks (Responses-API envelopes, reasoning content, native tool formats, tool-call streaming modes) — the hermes `provider_config.yaml` pattern made programmatic. Every deployment is BYOK: keys come from the user's config or environment variables, never stored or relayed by the SDK.
 
-## 8. Remaining intentional scope notes
+## 8. State management on the agent (hermes-agent)
 
-Two hermes-agent capabilities are deliberately out of scope for a library SDK rather than a full terminal application: the interactive TUI itself, and AGENTS.md repository conventions (Codex's `agents_md`). omni covers both needs through its public API: hosts build whatever UI they want on the typed event stream, and repository conventions can be injected verbatim via the `instructions` config option. MCP bridging (stdio and SSE) remains supported through the optional `loadMcpTools` module.
+hermes-agent is the only reference that keeps task state *on the agent itself* rather than inside the model's context, which is what makes its plans survive context compaction. v0.3.0 fuses that pattern with Codex's surgical editing and openCode's workspace conventions:
+
+| Capability | Codex | openCode | Hermes | omni v0.2.0 | omni v0.3.0 |
+| --- | --- | --- | --- | --- | --- |
+| Persistent todo list on the agent | yes (`todo.md` convention) | yes (`todo` tool) | yes (TodoStore, 256 items / 4 k chars caps, compaction re-injection) | in-memory only, dies on compaction | **CLOSED** — `TodoStore` with file persistence, per-item caps, and automatic re-injection after every compaction event |
+| File checkpoints + rollback | — | — | yes (git shadow-store) | none | **CLOSED** — `CheckpointStore` snapshots mutated files before every `write_file`/`shell`/`apply_patch` call; `checkpoint` tool lists and rolls back |
+| Surgical patch editing | yes (`apply_patch.rs`, `<<<SEARCH===REPLACE>>>`) | — | — | write whole file only | **CLOSED** — `apply_patch` tool parses Codex-style hunks, validates context, and supports CREATE/APPEND/DELETE operations |
+| Separate web fetch tool | — | yes (web tool, MaxOutputLength) | — | web_search only | **CLOSED** — `web_fetch` with configurable byte cap and save-to-file |
+| Host-supplied verification gate | — | — | yes (verify tool) | MoA advisory only | **CLOSED** — `verify_task` tool wired to a host-supplied `verifier` callback |
+| Repository instruction discovery | yes (AGENTS.md/codex.md walking cwd→root) | yes (defaultContextPaths incl. CLAUDE.md, .cursorrules, .github/copilot-instructions.md) | — | instructions as a string only | **CLOSED** — `discoverInstructions` scans Codex + openCode conventions automatically at startup; opt-out via config |
+| Config file with env-var key resolution | yes (config.json) | yes (config.yml) | yes (provider_config.yaml) | programmatic config only | **CLOSED** — `loadAgentFromConfig` accepts JSON/YAML, resolves `apiKeyEnv` from the environment |
+| Plugin system | — | yes (custom tool dirs) | yes (plugin dirs, `activate`) | none | **CLOSED** — `pluginsDirs` loads JS modules with `activate(agent, toolset)` |
+| Custom shell binary + args | — | yes (ShellConfig) | — | hardcoded `sh -c` | **CLOSED** — `shellConfig.path`/`args` wired into the `shell` tool |
+| Per-call usage events | yes | yes | yes | parse deltas manually | **CLOSED** — typed `usage` event (prompt/completion tokens + model) emitted after every LLM call |
+| Subagent iteration budget | yes | yes | yes | none | **CLOSED** — `SubagentDef.maxIterations` propagates into the subagent config |
+
+Two hermes-agent capabilities remain deliberately out of scope for a library SDK rather than a full terminal application: the interactive TUI itself, and the firecracker/seccomp sandbox process isolation (Codex's sandbox dirs). omni covers both needs through its public API: hosts build whatever UI they want on the typed event stream, and sandboxing is a deployment concern best left to the host's container or VM layer — the SDK's permission model, banned-command guardrails, and checkpoints provide the software-level safety net. MCP bridging (stdio and SSE) remains supported through the optional `loadMcpTools` module.
 
 ## Verdict
-
-Every identified gap from the v0.1.0 baseline is closed, the v0.2.0 resilience stack is *stricter* than any single reference (no reference combines openCode's classification, hermes's adaptive tiers, and Codex's context recovery in one client), the test suite grew from 43 to 56 passing tests covering the new behavior, and the package remains a single 300 KB-free import with a clean browser build.
+Every identified gap from the v0.1.0 baseline is closed, the v0.2.0 resilience stack is *stricter* than any single reference (no reference combines openCode's classification, hermes's adaptive tiers, and Codex's context recovery in one client), and v0.3.0 closes the second round of gaps: hermes-agent's agent-side state (TodoStore, checkpoints, verify gate, plugins), Codex's surgical patching and repository conventions, and openCode's workspace configuration (ShellConfig, instruction discovery, web fetch, config files) are all present and fused. No single reference combines agent-side task state, file checkpointing, and multi-ecosystem instruction discovery with a multi-provider BYOK client — omni does. The test suite grew from 56 to 91 passing tests covering the new behavior, and the package remains a single import with a clean browser build.

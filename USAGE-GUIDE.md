@@ -33,7 +33,7 @@ The SDK never stores or relays keys. Every agent instance is created with the us
 ```ts
 import { OmniAgent } from "@omni/agent";
 
-const agent = OmniAgent.create({
+const agent = await OmniAgent.create({
   model: "openai:gpt-5",           // "provider:model" reference
   apiKey: currentUserApiKey,       // your user's own key
 });
@@ -51,7 +51,7 @@ registerCustomProvider({
   apiMode: "chat_completions",      // "chat_completions" | "responses"
 });
 
-const agent = OmniAgent.create({ model: "my-vendor:hermes-3.5", apiKey: key });
+const agent = await OmniAgent.create({ model: "my-vendor:hermes-3.5", apiKey: key });
 ```
 
 A built-in **fallback chain** retries the next model on capacity or 5xx errors, and the `moa` option fans out to extra models for advisory review before answering — both patterns lifted directly from the source projects.
@@ -64,7 +64,7 @@ Tools are organized into named, composable bundles, the OpenHermes approach made
 import { toolset, tool } from "@omni/agent";
 
 // Enable built-in toolsets:
-const agent = OmniAgent.create({
+const agent = await OmniAgent.create({
   model: "openai:gpt-5", apiKey, toolsets: ["universal", "code"],
 });
 
@@ -93,7 +93,7 @@ tool(agent, {
 Adopted from Codex's `--approval-mode`, every tool call passes through the permission service before execution:
 
 ```ts
-const agent = OmniAgent.create({
+const agent = await OmniAgent.create({
   model: "openai:gpt-5", apiKey,
   permission: {
     default: "ask",                                    // auto | ask | deny
@@ -136,7 +136,7 @@ agent.on("elicitation", (e) => {
 Conversations are stored as threads (Codex pattern), and long-term memory (the OpenHermes MEMORY.md pattern) survives across sessions, injected into prompts automatically:
 
 ```ts
-const agent = OmniAgent.create({
+const agent = await OmniAgent.create({
   model: "openai:gpt-5", apiKey,
   memory: { enabled: true, path: ".omni-memory.json" },
 });
@@ -194,7 +194,7 @@ The browser build (`@omni/agent/browser`) strips only the Node-specific features
 ```html
 <script type="module">
   import { OmniAgent } from "@omni/agent/browser";
-  const agent = OmniAgent.create({ model: "openai:gpt-5", apiKey: input.value });
+  const agent = await OmniAgent.create({ model: "openai:gpt-5", apiKey: input.value });
   agent.on("content", (e) => render(e.content));
   const reply = await agent.chat("Summarize today's headlines");
 </script>

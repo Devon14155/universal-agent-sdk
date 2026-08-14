@@ -30,3 +30,17 @@ export { loadMcpTools } from "./tools/mcp.js";
 export type { McpServerConfig } from "./tools/mcp.js";
 export { ProviderClientImpl, safeParse } from "./providers/client.js";
 export type { ProviderProfile, ProviderClient, CompletionChoice, CompletionRequest, ChatMessage, ToolCall, ToolResult } from "./types.js";
+
+// ── v0.3.0: hermes TodoStore/checkpoints/verification, Codex apply_patch,
+//    openCode web_fetch/instructions/plugins
+export { TodoStore, capTodoText, formatTodoInjection } from "./todo.js";
+export type { TodoItem, TodoEntry, VerifierFn } from "./types.js";
+export { CheckpointStore } from "./checkpoint.js";
+export type { Checkpoint } from "./checkpoint.js";
+export { discoverInstructions, DEFAULT_INSTRUCTION_FILES } from "./instructions.js";
+export { loadAgentFromConfig, resolveApiKey } from "./config-loader.js";
+export type { AgentConfigFile } from "./config-loader.js";
+export { loadPlugins } from "./plugins.js";
+export type { PluginModule, PluginMeta } from "./plugins.js";
+export { applyPatchTool, webFetchTool, makeVerifyTaskTool, makeCheckpointTool } from "./tools/registry.js";
+export { parsePatch } from "./tools/extended.js";

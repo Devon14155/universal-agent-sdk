@@ -32,7 +32,7 @@ pnpm add @omni/agent
 import { OmniAgent } from "@omni/agent";
 
 // BYOK: your key, any OpenAI-compatible model.
-const agent = OmniAgent.create({
+const agent = await OmniAgent.create({
   model: "openai:gpt-5",             // "provider:model" reference
   apiKey: process.env.OPENAI_API_KEY, // required — we never store or relay it
 });
@@ -50,7 +50,7 @@ registerCustomProvider({
   authType: "api_key",
   apiMode: "chat_completions",
 });
-const agent = OmniAgent.create({ model: "my-provider:custom-model", apiKey: "..." });
+const agent = await OmniAgent.create({ model: "my-provider:custom-model", apiKey: "..." });
 ```
 
 | Provider preset | Example reference |
@@ -65,12 +65,18 @@ const agent = OmniAgent.create({ model: "my-provider:custom-model", apiKey: "...
 | LM Studio (local) | `lmstudio:any-model-name` |
 | Anything compatible | `registerCustomProvider(...)` |
 
+The SDK also loads a JSON or YAML config file (Codex/openCode/hermes pattern) with environment-variable key resolution: `await loadAgentFromConfig("./agent.json")` accepts `model`, `apiKeyEnv`, `maxIterations`, `checkpoints`, and `pluginsDirs`.
+
+## What's new in v0.3.0 — the second gap-closing round
+
+The v0.2.0 audit was run again, this time across the *agent-side* capabilities the references add on top of the loop: hermes-agent's state-on-the-agent machinery, Codex's surgical patching and repository conventions, and openCode's workspace configuration. Every gap is closed. The agent now keeps a persistent, compaction-proof **todo list** (`TodoStore` with file persistence, 256-item and 4,000-character caps, automatic re-injection after every context compaction); snapshots files into **checkpoints** before any mutating tool and exposes a `checkpoint` list/rollback tool; edits files surgically with a Codex-style **`apply_patch`** tool (`<<<SEARCH / === / REPLACE>>>` hunks with context validation, plus CREATE/APPEND/DELETE operations); fetches web pages through a dedicated **`web_fetch`** tool with a byte cap and save-to-file; exposes a **`verify_task`** tool wired to a host-supplied verification callback; discovers **repository instructions** automatically (`AGENTS.md`, `codex.md`, `CLAUDE.md`, `.cursorrules`, `.github/copilot-instructions.md`, `.cursor/rules/*.md`, …); supports a **plugin system** (`pluginsDirs` → modules with `activate(agent, toolset)`); accepts a custom **shell binary and args** (`shellConfig`); emits a typed **`usage`** event with token counts after every LLM call; and enforces per-subagent **`maxIterations`** budgets. The test suite grew from 56 to 91 passing tests.
+
 ## What the agent can do out of the box
 
 The default **"universal"** toolset makes the agent genuinely useful for anything — not just coding. It can track plans with a checklist (`todo`), ask you clarifying questions mid-turn (`clarify`, human-in-the-loop), search the web for research (`web_search`), do safe arithmetic (`calculate`), read and write text files (`read_file`, `write_file`), and remember facts across sessions (`memory`). Coding capabilities (`shell`, `execute_code`) live in the opt-in **"code"** toolset, so a generic assistant never gets shell access unless you explicitly grant it.
 
 ```ts
-const agent = OmniAgent.create({
+const agent = await OmniAgent.create({
   model: "openai:gpt-5",
   apiKey,
   toolsets: ["universal", "code"],          // opt-in powerful tools

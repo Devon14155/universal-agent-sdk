@@ -7,10 +7,14 @@ import { gatherAdvisory } from "./moa.js";
 import { PermissionService, type ApprovalLevel } from "./permission.js";
 import { ProviderClientImpl } from "./providers/client.js";
 import { getProfile, parseModelRef } from "./providers/registry.js";
+import { CheckpointStore } from "./checkpoint.js";
 import { SubagentRegistry } from "./subagent.js";
 import { ThreadStore } from "./thread.js";
-import { ToolRegistry, registerUniversalTools, registerCodeTools } from "./tools/registry.js";
-import { toolset } from "./tools/tool.js";
+import { TodoStore } from "./todo.js";
+import { ToolRegistry, registerUniversalTools, registerCodeTools, applyPatchTool, webFetchTool, makeVerifyTaskTool, makeCheckpointTool } from "./tools/registry.js";
+import { toolset, attachTodoStore, attachShellConfig } from "./tools/tool.js";
+import { discoverInstructions } from "./instructions.js";
+import { loadPlugins } from "./plugins.js";
 import type {
   ChatMessage,
   OmniAgentConfig,
@@ -40,6 +44,8 @@ export class OmniAgent {
   private subagents = new SubagentRegistry();
   private threads = new ThreadStore();
   private memoryStore?: MemoryStore;
+  private todoStore?: TodoStore;
+  private checkpointStore?: CheckpointStore;
   private skills?: import("./skills/skill.js").SkillManager;
   private elicitationResolvers = new Map<string, { resolve: (a: string) => void; promise: Promise<string> }>();
   private constructor(private config: OmniAgentConfig) {
@@ -53,7 +59,14 @@ export class OmniAgent {
     }
   }
 
-  static create(config: OmniAgentConfig): OmniAgent {
+  static async create(config: OmniAgentConfig): Promise<OmniAgent> {
+    const agent = new OmniAgent(config);
+    await agent.bootstrap();
+    return agent;
+  }
+
+  /** Sync factory when hosts don't need async init (plugins/instructions skipped). */
+  static createSync(config: OmniAgentConfig): OmniAgent {
     const agent = new OmniAgent(config);
     agent.bootstrapTools();
     return agent;
@@ -75,6 +88,80 @@ export class OmniAgent {
     toolset(this.tools, "files", ["read_file", "write_file"], { description: "File reading and writing." });
     toolset(this.tools, "code", ["shell", "execute_code", "read_file", "write_file"], { description: "Opt-in coding tools: shell + code execution. Requires permission policy review." });
     toolset(this.tools, "all", ["universal", "code"], { description: "Universal + coding tools. Only enable when you trust the agent." });
+
+    // v0.3.0 extended tools: surgical patching (Codex), URL fetching
+    // (openCode), verification (hermes), and checkpoint inspection.
+    this.tools.register(applyPatchTool);
+    this.tools.register(webFetchTool);
+    if (this.config.verifier) this.tools.register(makeVerifyTaskTool(this.config.verifier));
+    if (this.checkpointStore) this.tools.register(makeCheckpointTool(this.checkpointStore));
+
+    // openCode ShellConfig: route the configured shell binary/args into the
+    // shell tool on every call.
+    if (this.config.shellConfig) {
+      const shell = this.tools.get("shell");
+      if (shell) attachShellConfig(shell, this.config.shellConfig);
+    }
+  }
+
+  /** Full async bootstrap: todo store, checkpoints, instructions, plugins. */
+  private async bootstrap(): Promise<void> {
+    this.bootstrapTools();
+    this.setupTodoStore();
+    this.setupCheckpoints();
+    await this.loadInstructions();
+    await this.loadPlugins();
+  }
+
+  private setupTodoStore(): void {
+    // Persistent todo store (hermes TodoStore): survives compaction because
+    // the loop re-injects the preserved list under a stable header.
+    if (this.config.memory?.enabled !== false) {
+      this.todoStore = new TodoStore({ persistPath: this.config.memory?.path ? this.config.memory.path.replace(/\.(json|md)$/, "") + ".todos.json" : undefined });
+      const todo = this.tools.get("todo");
+      if (todo) attachTodoStore(todo, this.todoStore);
+    }
+  }
+
+  private setupCheckpoints(): void {
+    if (this.config.checkpoints?.enabled) {
+      this.checkpointStore = new CheckpointStore({ dir: this.config.checkpoints.dir, maxAgeHours: this.config.checkpoints.maxAgeHours });
+    }
+  }
+
+  private async loadInstructions(): Promise<void> {
+    // Codex AGENTS.md + openCode defaultContextPaths: discover instruction
+    // docs near cwd unless the host opts out or overrides with explicit paths.
+    if (this.config.discoverInstructions === false) return;
+    const paths = this.config.instructionsPaths ?? [process.cwd()];
+    let combined = "";
+    try {
+      combined = await discoverInstructions(process.cwd(), { paths });
+    } catch {
+      // Never fail startup over missing docs.
+    }
+    if (combined) {
+      this.config.instructions = [this.config.instructions ?? "", "# Discovered Instruction Documents\n\n" + combined].join("\n\n");
+    }
+  }
+
+  private async loadPlugins(): Promise<void> {
+    if (!this.config.pluginsDirs?.length) return;
+    try {
+      await loadPlugins(this.config.pluginsDirs, this, this.tools);
+    } catch (err) {
+      this.events.emit({ type: "error", sessionId: "init", error: err as Error });
+    }
+  }
+
+  /** Access the todo store for the re-injection hook used by the loop. */
+  getTodoStore(): TodoStore | undefined {
+    return this.todoStore;
+  }
+
+  /** Access the checkpoint store for the loop's pre-mutation snapshots. */
+  getCheckpointStore(): CheckpointStore | undefined {
+    return this.checkpointStore;
   }
 
   /* ──────────────────────────── Registration ────────────────────────── */
@@ -181,6 +268,8 @@ export class OmniAgent {
       permission: this.permission,
       waitElicitation: (sid, q) => this.waitForElicitation(sid, q),
       resolveSubagent: (name) => this.subagents.resolve(name, this.enabledToolNames()),
+      todoStore: this.todoStore,
+      checkpointStore: this.checkpointStore,
       memoryGet: () => this.memoryStore?.all() ?? "",
       skillContext: (t) => this.skills!.buildContext(t) + (moaContext ? `\n\n${moaContext}` : ""),
       buildClient: (model) => this.buildClient(model),

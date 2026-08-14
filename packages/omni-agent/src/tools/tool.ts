@@ -5,6 +5,7 @@ import type {
   ToolExecution,
   ToolSpec,
 } from "../types.js";
+import type { TodoStore } from "../todo.js";
 
 /**
  * Tool factory + toolsets.
@@ -32,7 +33,27 @@ export function tool(opts: {
     exposeToSubagents: opts.exposeToSubagents ?? true,
     sensitivity: opts.sensitivity ?? "safe",
   };
-  return { spec, execute: async (args, ctx) => opts.execute(args, ctx) };
+  const t: Tool = { spec, execute: async (args, ctx) => opts.execute(args, ctx) };
+  return t;
+}
+
+/** Inject openCode ShellConfig (shell binary + args) into the shell tool. */
+export function attachShellConfig(t: Tool, shellConfig: { path?: string; args?: string[] }): void {
+  if (t.spec.name !== "shell") return;
+  const base = t.execute.bind(t);
+  t.execute = async (args, ctx) => base({ ...args, shell_config: shellConfig }, ctx);
+}
+
+/** Inject the TodoStore into the todo tool (called once during OmniAgent bootstrap). */
+export function attachTodoStore(t: Tool, store: TodoStore): void {
+  if (t.spec.name !== "todo") return;
+  (t.spec as ToolSpec & { todoStore?: TodoStore }).todoStore = store;
+  const base = t.execute.bind(t);
+  t.execute = async (args, ctx) => {
+    const s = (t.spec as ToolSpec & { todoStore?: TodoStore }).todoStore;
+    if (s) s.replace(args.items as import("../types.js").TodoItem[]);
+    return base(args, ctx);
+  };
 }
 
 /* ─────────────────────────── Toolsets ─────────────────────────────────── */

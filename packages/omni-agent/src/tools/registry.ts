@@ -285,8 +285,12 @@ export const shellTool = tool({
       const { execFile } = await import("node:child_process");
       // Cap per-call timeout at 10 minutes (openCode max 600000ms).
       const timeout = Math.min(Math.max(Number(args.timeout_ms) || 30_000, 1000), 600_000);
+      // openCode ShellConfig: host can override the shell binary and its args
+      // (e.g. bash -l for a login shell, or a custom interpreter).
+      const shellCmd = String((args as { shell_config?: { path?: string; args?: string[] } }).shell_config?.path ?? "sh");
+      const shellArgs = (args as { shell_config?: { path?: string; args?: string[] } }).shell_config?.args ?? ["-c"];
       const result = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-        execFile("sh", ["-c", cmd], { timeout, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+        execFile(shellCmd, [...shellArgs, cmd], { timeout, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
           if (err && !stdout && !stderr) return reject(err);
           resolve({ stdout: String(stdout), stderr: String(stderr) });
         });
@@ -299,6 +303,8 @@ export const shellTool = tool({
     }
   },
 });
+
+export { applyPatchTool, webFetchTool, makeVerifyTaskTool, makeCheckpointTool } from "./extended.js";
 
 export const codeExecTool = tool({
   name: "execute_code",

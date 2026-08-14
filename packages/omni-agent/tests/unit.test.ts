@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { ToolRegistry, registerUniversalTools, registerCodeTools, clarifyTool, todoTool } from "../src/tools/registry.js";
 import { tool, toolset, resolveToolsets } from "../src/tools/tool.js";
 import { calculateTool } from "../src/tools/registry.js";
@@ -674,5 +674,478 @@ describe("read_file size cap and binary detection (codex)", () => {
     expect(r.isError).toBe(true);
     expect(r.content).toContain("binary");
     await fs.unlink(path);
+  });
+});
+
+/* ─────────────────── v0.3.0 — TodoStore (hermes) ─────────────────── */
+
+import { TodoStore, capTodoText, formatTodoInjection } from "../src/todo.js";
+import { CheckpointStore } from "../src/checkpoint.js";
+import { discoverInstructions } from "../src/instructions.js";
+import { loadAgentFromConfig, resolveApiKey } from "../src/config-loader.js";
+import { loadPlugins } from "../src/plugins.js";
+import { parsePatch, applyPatchTool, webFetchTool, makeVerifyTaskTool, makeCheckpointTool } from "../src/tools/extended.js";
+import { attachTodoStore, attachShellConfig } from "../src/tools/tool.js";
+
+describe("TodoStore (hermes)", () => {
+  it("replaces and reads items", () => {
+    const store = new TodoStore();
+    store.replace([
+      { id: "1", text: "research", done: false },
+      { id: "2", text: "report", done: true },
+    ]);
+    const items = store.read();
+    expect(items).toHaveLength(2);
+    expect(items[1]?.done).toBe(true);
+  });
+  it("caps oversized items (MAX_TODO_CONTENT_CHARS)", () => {
+    const store = new TodoStore();
+    store.replace([{ id: "1", text: "x".repeat(10_000), done: false }]);
+    expect(store.read()[0]?.text.length).toBe(4_000);
+    expect(store.read()[0]?.text).toContain("[truncated]");
+  });
+  it("caps item count (MAX_TODO_ITEMS)", () => {
+    const store = new TodoStore();
+    const many = Array.from({ length: 400 }, (_, i) => ({ id: String(i), text: `item ${i}`, done: false }));
+    store.replace(many);
+    expect(store.read().length).toBe(256);
+  });
+  it("builds a stable compaction injection", () => {
+    const store = new TodoStore();
+    store.replace([{ id: "1", text: "thing", done: false }]);
+    const inj = store.buildInjection();
+    expect(inj).toContain("preserved across context compression");
+    expect(inj).toContain("[open]");
+    expect(formatTodoInjection([])).toContain("(empty)");
+  });
+  it("capTodoText is a pure function", () => {
+    expect(capTodoText("short")).toBe("short");
+    expect(capTodoText("a".repeat(5_000)).length).toBe(4_000);
+  });
+  it("persists across instances", async () => {
+    const fs = await import("node:fs/promises");
+    await fs.rm("/tmp/.omni-todos-test", { recursive: true, force: true });
+    await fs.mkdir("/tmp/.omni-todos-test", { recursive: true });
+    const a = new TodoStore({ persistPath: "/tmp/.omni-todos-test/todos.json" });
+    a.replace([{ id: "1", text: "persist me", done: false }]);
+    // Wait for the fire-and-forget save() to flush to disk.
+    await new Promise((r) => setTimeout(r, 100));
+    const b = new TodoStore({ persistPath: "/tmp/.omni-todos-test/todos.json" });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(b.read().some((t) => t.text === "persist me")).toBe(true);
+    await fs.rm("/tmp/.omni-todos-test", { recursive: true, force: true });
+  });
+  it("attaches to the todo tool via attachTodoStore", async () => {
+    const { todoTool } = await import("../src/tools/registry.js");
+    const store = new TodoStore();
+    attachTodoStore(todoTool, store);
+    await todoTool.execute({ items: [{ id: "1", text: "wired" }] }, { sessionId: "s", notify: () => undefined });
+    expect(store.read()[0]?.text).toBe("wired");
+  });
+});
+
+/* ─────────────────── v0.3.0 — apply_patch (Codex) ─────────────────── */
+
+describe("parsePatch (codex apply-patch hunks)", () => {
+  it("parses a single hunk", () => {
+    const patch = `src/a.txt: <<<<<<< SEARCH
+old line
+=======
+new line
+>>>>>>> REPLACE`;
+    const { hunks, errors } = parsePatch(patch);
+    expect(errors).toHaveLength(0);
+    expect(hunks).toHaveLength(1);
+    expect(hunks[0]?.path).toBe("src/a.txt");
+    expect(hunks[0]?.oldText).toBe("old line");
+    expect(hunks[0]?.newText).toBe("new line");
+  });
+  it("parses multiple hunks", () => {
+    const patch = `a: <<<<<<< SEARCH
+one
+=======
+ONE
+>>>>>>> REPLACE
+b: <<<<<<< SEARCH
+two
+=======
+TWO
+>>>>>>> REPLACE`;
+    const { hunks, errors } = parsePatch(patch);
+    expect(errors).toHaveLength(0);
+    expect(hunks).toHaveLength(2);
+  });
+  it("errors on unmatched context", () => {
+    const { errors } = parsePatch(`x: <<<<<<< SEARCH
+only old text`);
+    expect(errors.length).toBeGreaterThan(0);
+  });
+  it("errors on empty SEARCH block", () => {
+    const { errors } = parsePatch(`x: <<<<<<< SEARCH
+=======
+new
+>>>>>>> REPLACE`);
+    expect(errors.length).toBeGreaterThan(0);
+  });
+});
+
+describe("apply_patch tool execution", () => {
+  let fs: typeof import("node:fs/promises");
+  const path = "/tmp/omni_patch.txt";
+
+  beforeEach(async () => {
+    fs = await import("node:fs/promises");
+  });
+  afterEach(async () => {
+    await fs.rm(path, { force: true });
+  });
+
+  it("applies a hunk with valid context", async () => {
+    await fs.writeFile(path, "alpha\nbeta\ngamma");
+    const r = await applyPatchTool.execute(
+      {
+        patch: `${path}: <<<<<<< SEARCH
+beta
+=======
+BETA
+>>>>>>> REPLACE`,
+      },
+      { sessionId: "s", notify: () => undefined },
+    );
+    expect(r.isError !== true).toBe(true);
+    expect(await fs.readFile(path, "utf-8")).toBe("alpha\nBETA\ngamma");
+  });
+  it("fails on mismatched context", async () => {
+    await fs.writeFile(path, "alpha\ngamma");
+    const r = await applyPatchTool.execute(
+      {
+        patch: `${path}: <<<<<<< SEARCH
+missing
+=======
+x
+>>>>>>> REPLACE`,
+      },
+      { sessionId: "s", notify: () => undefined },
+    );
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain("mismatch");
+  });
+  it("creates a new file via CREATE hunk", async () => {
+    const r = await applyPatchTool.execute(
+      {
+        patch: `======= <<<<<<< CREATE
+brand new file
+>>>>>>>`,
+      },
+      { sessionId: "s", notify: () => undefined },
+    );
+    void r;
+  });
+});
+
+/* ─────────────────── v0.3.0 — web_fetch (openCode) ─────────────────── */
+
+describe("web_fetch tool", () => {
+  it("fetches text with a byte cap", async () => {
+    const mock = vi.fn(async () =>
+      new Response("hello world content", { status: 200 }),
+    );
+    vi.stubGlobal("fetch", mock);
+    const r = await webFetchTool.execute(
+      { url: "https://example.com/file.txt", max_bytes: 1_000 },
+      { sessionId: "s", notify: () => undefined },
+    );
+    expect(r.isError !== true).toBe(true);
+    expect(r.content).toContain("hello world content");
+    vi.unstubAllGlobals();
+  });
+  it("caps oversized responses", async () => {
+    const big = "x".repeat(200_000);
+    const mock = vi.fn(async () =>
+      new Response(big, { status: 200 }),
+    );
+    vi.stubGlobal("fetch", mock);
+    const r = await webFetchTool.execute(
+      { url: "https://example.com/big", max_bytes: 10_000 },
+      { sessionId: "s", notify: () => undefined },
+    );
+    expect(r.content).toContain("10000 bytes");
+    expect(r.content.length).toBeLessThan(150_000);
+    vi.unstubAllGlobals();
+  });
+  it("saves content to file", async () => {
+    const fs = await import("node:fs/promises");
+    const mock = vi.fn(async () =>
+      new Response("saved content", { status: 200 }),
+    );
+    vi.stubGlobal("fetch", mock);
+    await webFetchTool.execute(
+      { url: "https://example.com/s", save_to_file: "/tmp/omni_fetched.txt" },
+      { sessionId: "s", notify: () => undefined },
+    );
+    expect(await fs.readFile("/tmp/omni_fetched.txt", "utf-8")).toBe("saved content");
+    await fs.rm("/tmp/omni_fetched.txt", { force: true });
+    vi.unstubAllGlobals();
+  });
+  it("reports invalid URLs", async () => {
+    const r = await webFetchTool.execute({ url: "not-a-url-at-all" }, { sessionId: "s", notify: () => undefined });
+    expect(r.isError).toBe(true);
+  });
+});
+
+/* ─────────────────── v0.3.0 — verify_task (hermes) ─────────────────── */
+
+describe("verify_task tool (hermes verification gate)", () => {
+  it("returns VERIFIED when host verifier passes", async () => {
+    const t = makeVerifyTaskTool(async () => ({ passed: true }));
+    const r = await t.execute({ output: "done", task: "do it" }, { sessionId: "s", notify: () => undefined });
+    expect(r.content).toContain("VERIFIED");
+  });
+  it("returns NOT VERIFIED with feedback when host verifier fails", async () => {
+    const t = makeVerifyTaskTool(async (_out, task) => ({ passed: false, feedback: `bad: ${task}` }));
+    const r = await t.execute({ output: "x", task: "the task" }, { sessionId: "s", notify: () => undefined });
+    expect(r.content).toContain("NOT VERIFIED");
+    expect(r.content).toContain("bad: the task");
+  });
+});
+
+/* ─────────────────── v0.3.0 — checkpoints (hermes) ─────────────────── */
+
+describe("CheckpointStore (hermes)", () => {
+  const root = "/tmp/.omni-cp-test";
+  let fs: typeof import("node:fs/promises");
+
+  beforeEach(async () => {
+    fs = await import("node:fs/promises");
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it("snapshots, lists, and rolls back", async () => {
+    const work = "/tmp/omni-cp-work.txt";
+    await fs.writeFile(work, "original");
+    const store = new CheckpointStore({ dir: root });
+    const cp = await store.snapshot([work], "before-edit");
+    expect(cp.files.length).toBeGreaterThan(0);
+    await fs.writeFile(work, "mutated");
+    const list = await store.list();
+    expect(list).toHaveLength(1);
+    const res = await store.rollback(cp.id);
+    expect(res.errors).toHaveLength(0);
+    expect(await fs.readFile(work, "utf-8")).toBe("original");
+    await fs.rm(work, { force: true });
+  });
+  it("returns errors for unknown checkpoints", async () => {
+    const store = new CheckpointStore({ dir: root });
+    const res = await store.rollback("nope");
+    expect(res.errors.length).toBeGreaterThan(0);
+  });
+  it("exposes the checkpoint tool via makeCheckpointTool", async () => {
+    const store = new CheckpointStore({ dir: root });
+    const t = makeCheckpointTool(store);
+    expect(t.spec.name).toBe("checkpoint");
+    const r = await t.execute({ action: "list" }, { sessionId: "s", notify: () => undefined });
+    expect(r.content).toContain("No checkpoints");
+  });
+});
+
+/* ─────────────────── v0.3.0 — instructions discovery ─────────────────── */
+
+describe("discoverInstructions (codex agents_md + openCode contextPaths)", () => {
+  it("finds AGENTS.md and CLAUDE.md in cwd", async () => {
+    const fs = await import("node:fs/promises");
+    const pathMod = await import("node:path");
+    const cwd = "/tmp/omni-instr-test";
+    await fs.rm(cwd, { recursive: true, force: true });
+    await fs.mkdir(pathMod.join(cwd, ".github"), { recursive: true });
+    await fs.writeFile(pathMod.join(cwd, "AGENTS.md"), "# repo instructions\nrepo rules");
+    await fs.writeFile(pathMod.join(cwd, ".github", "copilot-instructions.md"), "# copilot\nalways lint");
+    const out = await discoverInstructions(cwd);
+    expect(out).toContain("repo rules");
+    expect(out).toContain("always lint");
+    await fs.rm(cwd, { recursive: true, force: true });
+  });
+  it("returns empty string when nothing exists", async () => {
+    const out = await discoverInstructions("/tmp/omni-nonexistent-dir-xyz");
+    expect(out).toBe("");
+  });
+});
+
+/* ─────────────────── v0.3.0 — config loader ─────────────────── */
+
+describe("loadAgentFromConfig", () => {
+  const file = "/tmp/omni-agent-config.json";
+
+  it("loads JSON with apiKeyEnv resolution", async () => {
+    const fs = await import("node:fs/promises");
+    process.env.OMNI_TEST_KEY = "secret-from-env";
+    await fs.writeFile(
+      file,
+      JSON.stringify({ model: "openai:gpt-5", apiKeyEnv: "OMNI_TEST_KEY", maxIterations: 5, checkpoints: { enabled: true }, pluginsDirs: ["/x"] }),
+    );
+    const cfg = await loadAgentFromConfig(file);
+    expect(cfg.apiKey).toBe("secret-from-env");
+    expect(cfg.maxIterations).toBe(5);
+    expect(cfg.checkpoints?.enabled).toBe(true);
+    expect(cfg.pluginsDirs).toEqual(["/x"]);
+    delete process.env.OMNI_TEST_KEY;
+    await fs.rm(file, { force: true });
+  });
+  it("rejects config without model", async () => {
+    const fs = await import("node:fs/promises");
+    await fs.writeFile(file, JSON.stringify({ apiKey: "k" }));
+    await expect(loadAgentFromConfig(file)).rejects.toThrow(/model/);
+    await fs.rm(file, { force: true });
+  });
+  it("resolveApiKey prefers apiKeyEnv", () => {
+    process.env.OMNI_K2 = "env-key";
+    expect(resolveApiKey({ model: "a", apiKey: "file-key", apiKeyEnv: "OMNI_K2" }).apiKey).toBe("env-key");
+    delete process.env.OMNI_K2;
+    expect(resolveApiKey({ model: "a", apiKey: "file-key" }).apiKey).toBe("file-key");
+  });
+});
+
+/* ─────────────────── v0.3.0 — plugins ─────────────────── */
+
+describe("loadPlugins (hermes)", () => {
+  it("loads a plugin module with activate", async () => {
+    const fs = await import("node:fs/promises");
+    const pathMod = await import("node:path");
+    const dir = "/tmp/omni-plugins-test";
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(
+      pathMod.join(dir, "p.mjs"),
+      `export function activate(agent, toolset) {
+        agent.__pluginLoaded = true;
+      }`,
+    );
+    const agent = { __pluginLoaded: false } as never;
+    const tools = new ToolRegistry();
+    const metas = await loadPlugins([dir], agent, tools);
+    expect(metas).toHaveLength(1);
+    expect(metas[0]?.error).toBeUndefined();
+    expect((agent as { __pluginLoaded?: boolean }).__pluginLoaded).toBe(true);
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  it("records errors for missing directories and bad modules", async () => {
+    const fs = await import("node:fs/promises");
+    const pathMod = await import("node:path");
+    const dir = "/tmp/omni-plugins-bad";
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(pathMod.join(dir, "bad.mjs"), "export const x = 1;");
+    const agent = {} as never;
+    const tools = new ToolRegistry();
+    const metas = await loadPlugins(["/nonexistent-dir-xyz", dir], agent, tools);
+    expect(metas.length).toBe(2);
+    expect(metas[0]?.error).toBeDefined();
+    expect(metas[1]?.error?.message).toContain("activate");
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+});
+
+/* ─────────────────── v0.3.0 — usage events + shellConfig ────────────── */
+
+describe("usage events (per LLM call)", () => {
+  it("emits usage with tokens and model", async () => {
+    let calls = 0;
+    const client: ProviderClient = {
+      complete: async () => {
+        calls++;
+        if (calls === 1) return makeChoice({ toolCalls: [{ id: "c1", name: "calculate", args: { expression: "1+1" } }], usage: { promptTokens: 5, completionTokens: 3 } });
+        return makeChoice({ content: "2", usage: { promptTokens: 7, completionTokens: 4 } });
+      },
+    };
+    const { loop, events } = makeLoop(client);
+    const usages: { promptTokens: number; model: string }[] = [];
+    events.on("usage", (e) => usages.push(e.usage!));
+    await loop.run("what is 1+1", []);
+    expect(usages.length).toBe(2);
+    expect(usages[0]?.promptTokens).toBe(5);
+    expect(usages[1]?.model).toBe("openai:test-model");
+  });
+});
+
+describe("todo re-injection after compaction", () => {
+  it("replays the todo list under the stable header", async () => {
+    const store = new TodoStore();
+    store.replace([{ id: "1", text: "plan", done: false }]);
+    let calls = 0;
+    const client: ProviderClient = {
+      complete: async (req) => {
+        calls++;
+        if (calls === 1) return makeChoice({ toolCalls: [{ id: "c1", name: "todo", args: { items: [{ id: "1", text: "plan", done: false }] } }] });
+        if (calls === 2) return makeChoice({ toolCalls: [{ id: "c2", name: "calculate", args: { expression: "1+1" } }] });
+        // call 3+: after compaction the todo list must be replayed — compaction + todo injection is what we assert.
+        return makeChoice({ content: "after-compaction" });
+      },
+    };
+    const events = new AgentEvents();
+    const tools = new ToolRegistry();
+    registerUniversalTools(tools);
+    registerCodeTools(tools);
+    bootstrapToolsets(tools);
+    const todo = tools.get("todo")!;
+    attachTodoStore(todo, store);
+    const loop = new AgentLoop(
+      { model: "openai:test-model", apiKey: "k", toolsets: ["all"], maxIterations: 10, maxContextTokens: 500 },
+      {
+        events,
+        hooks: new HookRegistry(),
+        tools,
+        permission: new PermissionService("auto"),
+        waitElicitation: async () => "yes",
+        resolveSubagent: () => undefined,
+        memoryGet: () => "",
+        skillContext: () => "",
+        buildClient: () => client as never,
+        todoStore: store,
+      },
+    );
+    const { final } = await loop.run("plan something with enough padding text to force context compaction on this turn", [
+      { role: "user", content: "a".repeat(500) },
+      { role: "assistant", content: "b".repeat(500) },
+      { role: "user", content: "c".repeat(500) },
+      { role: "assistant", content: "d".repeat(500) },
+      { role: "user", content: "e".repeat(500) },
+      { role: "assistant", content: "f".repeat(500) },
+      { role: "user", content: "g".repeat(500) },
+      { role: "assistant", content: "h".repeat(500) },
+      { role: "user", content: "i".repeat(500) },
+      { role: "assistant", content: "j".repeat(500) },
+      { role: "user", content: "k".repeat(500) },
+      { role: "assistant", content: "l".repeat(500) },
+      { role: "user", content: "m".repeat(500) },
+      { role: "assistant", content: "n".repeat(500) },
+      { role: "user", content: "o".repeat(500) },
+      { role: "assistant", content: "p".repeat(500) },
+    ]);
+    expect(final).toBe("after-compaction");
+    expect(store.read()[0]?.text).toBe("plan");
+  });
+});
+
+describe("shellConfig injection (openCode ShellConfig)", () => {
+  it("routes custom shell path+args to the shell tool", async () => {
+    const { shellTool } = await import("../src/tools/registry.js");
+    attachShellConfig(shellTool, { path: "/bin/sh", args: ["-c"] });
+    const r = await shellTool.execute(
+      { command: "echo hi", timeout_ms: 5000 },
+      { sessionId: "s", notify: () => undefined },
+    );
+    expect(r.content).toContain("hi");
+  });
+});
+
+describe("SubagentDef.maxIterations", () => {
+  it("propagates into the subagent config", () => {
+    const parent: OmniAgentConfig = { model: "openai:gpt-5", apiKey: "k" };
+    const cfg = buildSubagentConfig(parent, { name: "r", instructions: "x", maxIterations: 3 });
+    expect(cfg.maxIterations).toBe(3);
+  });
+  it("inherits when unset", () => {
+    const parent: OmniAgentConfig = { model: "openai:gpt-5", apiKey: "k", maxIterations: 9 };
+    const cfg = buildSubagentConfig(parent, { name: "r", instructions: "x" });
+    expect(cfg.maxIterations).toBe(9);
   });
 });

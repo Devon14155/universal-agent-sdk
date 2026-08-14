@@ -118,7 +118,9 @@ export type AgentEventType =
   | "elicitation" // human-in-the-loop question from the agent
   | "finish"
   | "compaction" // context was summarized
-  | "delegateStart" | "delegateEnd";
+  | "delegateStart" | "delegateEnd"
+  | "usage" // per-call token usage
+  | "checkpoint"; // checkpoint taken
 
 export interface AgentEvent {
   type: AgentEventType;
@@ -128,6 +130,8 @@ export interface AgentEvent {
   toolResult?: ToolResult;
   error?: Error;
   question?: string; // elicitation prompt
+  usage?: { promptTokens: number; completionTokens: number; model: string };
+  checkpoint?: { id: string; label?: string; files: number };
   done?: boolean;
   finishReason?: "stop" | "tool_use" | "length" | "cancelled" | "error" | "guardrail_halt";
 }
@@ -224,8 +228,49 @@ export interface OmniAgentConfig {
   moa?: { enabled?: boolean; models?: string[] };
   /** Abort the whole agent from outside. */
   signal?: AbortSignal;
+
+  // ─── v0.3.0 additions (round-2 audit: Codex / openCode / Hermes) ───
+
+  /** Directories/files to scan for instruction documents (AGENTS.md, CLAUDE.md, opencode.md, .cursorrules …). */
+  instructionsPaths?: string[];
+  /** When true, instructions documents are discovered automatically from cwd. Default true. */
+  discoverInstructions?: boolean;
+  /** Transparent filesystem snapshots before mutating tool calls (hermes checkpoints). */
+  checkpoints?: { enabled?: boolean; dir?: string; maxAgeHours?: number };
+  /** Node-only: JS plugin modules loaded from these directories (hermes plugins). */
+  pluginsDirs?: string[];
+  /** Optional host-supplied verifier for the verify_task tool (hermes verification gate). */
+  verifier?: (output: string, task: string) => Promise<{ passed: boolean; feedback?: string }>;
+  /** Shell configuration for the shell tool (openCode ShellConfig). */
+  shellConfig?: { path?: string; args?: string[] };
   /** Max retry attempts for transient provider errors (openCode maxRetries). Default 3. */
   maxRetries?: number;
   /** Auto-recover from context-window-exceeded errors by compacting once and retrying (Codex compact_model_fallback). Default true. */
   recoverContextExceeded?: boolean;
 }
+
+/* ───────────────────────── Todo store (hermes TodoStore) ───────────────── */
+
+export interface TodoItem {
+  id: string;
+  text: string;
+  done?: boolean;
+}
+
+export interface TodoEntry {
+  id: string;
+  text: string;
+  done?: boolean;
+  updatedAt?: number;
+}
+
+/** The header prefix the loop uses to re-inject the todo list after compaction (hermes TODO_INJECTION_HEADER). */
+export const TODO_INJECTION_HEADER = "[Your active task list was preserved across context compression]";
+
+/** Hard cap on a single todo item's text length (hermes MAX_TODO_CONTENT_CHARS). */
+export const MAX_TODO_CONTENT_CHARS = 4_000;
+/** Hard cap on the number of todo items (hermes MAX_TODO_ITEMS). */
+export const MAX_TODO_ITEMS = 256;
+
+/** Host-supplied verifier signature for the verify_task tool (hermes verification gate). */
+export type VerifierFn = (output: string, task: string) => Promise<{ passed: boolean; feedback?: string }>;

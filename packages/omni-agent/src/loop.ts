@@ -7,6 +7,8 @@ import { ProviderClientImpl, truncateResult } from "./providers/client.js";
 import { getProfile, parseModelRef } from "./providers/registry.js";
 import { buildSubagentConfig, buildSubagentPrompt, type ResolvedSubagent, type SubagentDef } from "./subagent.js";
 import { compact, DEFAULT_MAX_CONTEXT_TOKENS, estimateTokens } from "./compaction.js";
+import { type TodoStore } from "./todo.js";
+import { type CheckpointStore } from "./checkpoint.js";
 import { ToolRegistry } from "./tools/registry.js";
 import { resolveToolsets } from "./tools/tool.js";
 import type {
@@ -40,6 +42,8 @@ export interface LoopDeps {
   memoryGet?: () => string;
   skillContext?: (recentText: string) => string;
   buildClient: (model: string) => ProviderClientImpl;
+  todoStore?: TodoStore;
+  checkpointStore?: CheckpointStore;
 }
 
 export class AgentLoop {
@@ -90,6 +94,12 @@ export class AgentLoop {
           const { messages: compacted, summary } = await compact(messages, this.clientFor(model), model);
           messages = compacted;
           if (summary) this.deps.events.emit({ type: "compaction", sessionId, content: "Conversation context was summarized." });
+          // hermes TodoStore re-injection: the todo list lives outside the
+          // model's context, so after summarization we replay it under a
+          // stable header the model re-reads on the very next turn.
+          if (this.deps.todoStore) {
+            messages.push({ role: "user", content: this.deps.todoStore.buildInjection() });
+          }
         }
 
         // ── LLM call with fallback chain (codex responses_retry) ──
@@ -103,6 +113,9 @@ export class AgentLoop {
             maxRetries: this.config.maxRetries,
             onDelta: (d) => this.deps.events.emit({ type: "content", sessionId, content: d }),
           });
+          // Per-call token usage event (openCode usage channel) so hosts
+          // can track spend without parsing deltas.
+          this.deps.events.emit({ type: "usage", sessionId, usage: { promptTokens: choice.usage.promptTokens, completionTokens: choice.usage.completionTokens, model } });
         } catch (err) {
           // Codex `compact_model_fallback`: a context-window-exceeded error
           // isn't fatal — compact once and retry on the SAME model (the
@@ -187,6 +200,16 @@ export class AgentLoop {
           if (!tool) {
             results.push({ tool_call_id: call.id, content: `Unknown tool "${call.name}". Available: ${toolNames.join(", ")}.`, isError: true });
             continue;
+          }
+
+          // hermes checkpoint: snapshot affected files before mutating tools.
+          if (this.deps.checkpointStore && (tool.spec.sensitivity === "write" || tool.spec.name === "shell" || tool.spec.name === "apply_patch") && typeof call.args.path === "string") {
+            try {
+              const cp = await this.deps.checkpointStore.snapshot([call.args.path]);
+              this.deps.events.emit({ type: "checkpoint", sessionId, checkpoint: { id: cp.id, label: `${call.name}: ${call.args.path}`.slice(0, 80), files: cp.files.length } });
+            } catch {
+              // Checkpoint failure is never fatal to the tool call.
+            }
           }
 
           this.deps.events.emit({ type: "toolCallStart", sessionId, toolCall: call });
