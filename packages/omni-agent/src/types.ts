@@ -131,7 +131,8 @@ export type AgentEventType =
   | "plan" // openCode plan mode: plan proposal awaiting host approval
   | "recurring" // hermes /loop: a recurring run completed a cycle
   | "graphStep" // LangGraph-style graph: a node completed
-  | "interrupt"; // graph paused for host inspection (HITL)
+  | "interrupt" // graph paused for host inspection (HITL)
+  | "debate"; // CrewAI/AutoGen-style debate panel turn
 
 /** Payload for a completed recurring-run cycle (hermes /loop). */
 export interface RecurringEvent {
@@ -196,6 +197,8 @@ export interface AgentEvent {
   graphStep?: { node: string; writes: Record<string, unknown>; step: number; next?: string[] };
   /** LangGraph-style interrupt: the graph paused and awaits host inspection/resume. */
   interrupt?: { message?: string; next: string[] };
+  /** CrewAI/AutoGen-style debate panel: one participant's turn. */
+  debate?: { topic: string; round: number; phase: string; speaker: string; message: string };
   done?: boolean;
   finishReason?: "stop" | "tool_use" | "length" | "cancelled" | "error" | "guardrail_halt";
 }

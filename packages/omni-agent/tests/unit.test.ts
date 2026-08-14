@@ -2149,3 +2149,448 @@ describe("v0.7.0 — LangGraph gap closure (fan-in, Command/Send, channels, retr
     });
   });
 });
+
+import { DebatePanel, DebateAgent, DebateTurn, DebateResult, DebateOptions, Crew } from "../src/debate.js";
+import { EventSink, pipe, ConsoleSink, JsonFileSink, WebhookSink, LangSmithExporter } from "../src/observe.js";
+import * as env from "../src/env.js";
+
+/* ───────────────────────── helpers (must precede usage) ───────────────────────── */
+
+type RunBatch = { id: string; name: string } & Record<string, unknown>;
+interface RunRecordFull {
+  id: string;
+  name: string;
+  run_type: string;
+  parent_run_id?: string;
+  dotted_order?: string;
+  start_time: string;
+  end_time?: string;
+  outputs?: Record<string, unknown>;
+  error?: string;
+  inputs?: Record<string, unknown>;
+}
+
+/** Minimal AgentEvents-like emitter for the pipe() test. */
+class FakeEmitter {
+  private handlers = new Map<string, Array<(e: AgentEvent) => void>>();
+  on(type: AgentEvent["type"], fn: (e: AgentEvent) => void): () => void {
+    const arr = this.handlers.get(type) ?? [];
+    arr.push(fn);
+    this.handlers.set(type, arr);
+    return () => {
+      this.handlers.set(
+        type,
+        arr.filter((h) => h !== fn),
+      );
+    };
+  }
+  emit(e: AgentEvent): void {
+    (this.handlers.get(e.type) ?? []).forEach((h) => h(e));
+  }
+}
+
+
+
+describe("v0.8.0 — CrewAI/AutoGen debate semantics", () => {
+  function makeDebateAgent(partial: Partial<DebateAgent> & { id: string }): DebateAgent {
+    const goals: Record<string, string> = {
+      researcher: "Gather factual, sourced evidence for the topic.",
+      expert: "Propose a concrete, practical plan from the evidence.",
+      critic: "Find gaps, risks, and counter-arguments. Be adversarial.",
+    };
+    return {
+      goal: goals[partial.id] ?? "Contribute to the discussion.",
+      backstory: "Speak concisely.",
+      ...partial,
+    };
+  }
+
+  function makeAgentForDebate(responses: Record<string, string>): OmniAgent {
+    const agent = OmniAgent.createSync({
+      model: "openai:gpt-4.1-mini",
+      apiKey: "sk-test",
+      baseUrl: "http://127.0.0.1:1",
+    });
+    // Mock the chat method: every turn picks the role label from the message
+    // to return a deterministic, transcript-visible reply.
+    agent.chat = async (msg: string) => {
+      const m = msg.toLowerCase();
+      // Objection-round prompt: accept the verdict unless the mock is told to object.
+      if (m.includes("if you materially object")) {
+        return "objection" in responses ? (responses["objection"] as string) : "I accept the verdict.";
+      }
+      for (const key of Object.keys(responses)) {
+        if (m.includes(key.toLowerCase()) || m.includes(key)) return responses[key];
+      }
+      return `reply from ${Object.keys(responses).find((k) => m.includes(k.toLowerCase()) || m.includes(k)) ?? Object.keys(responses)[0] ?? "agent"}`;
+    };
+    return agent;
+  }
+
+  it("debate panel: debate strategy runs positions, cross-exam, rebuttal, verdict, stabilization", async () => {
+    const agent = makeAgentForDebate({
+      researcher: "Researcher claim: X is supported by evidence A.",
+      expert: "Expert plan: do Y then Z.",
+      critic: "Critic objection: evidence A is dated.",
+      synthesizer: "Panel verdict: adopt X with plan Y.",
+      objection: "Objection: evidence A is dated!",
+    });
+    const panel = new DebatePanel(
+      [
+        makeDebateAgent({ id: "researcher", role: "Researcher", goal: "Gather evidence." }),
+        makeDebateAgent({ id: "expert", role: "Expert", goal: "Propose a plan." }),
+        makeDebateAgent({ id: "critic", role: "Critic", goal: "Object.", critic: true }),
+        makeDebateAgent({ id: "synth", role: "Synthesizer", goal: "Decide.", synthesis: true }),
+      ],
+      agent,
+    );
+    const result = await panel.run("Should we adopt X?");
+    const phases = result.transcript.map((t) => t.phase);
+    expect(phases).toContain("position");
+    expect(phases).toContain("cross_examination");
+    expect(phases).toContain("rebuttal");
+    expect(phases).toContain("verdict");
+    expect(phases).toContain("objection");
+    expect(result.verdict.length).toBeGreaterThan(0);
+    expect(result.rounds).toBeGreaterThanOrEqual(1);
+    // The "objection" mock key makes every participant object to the verdict,
+    // so objections appear in the transcript and stabilization fails.
+    expect(result.stabilized).toBe(false);
+  });
+
+  it("debate panel: objection round loops back when someone objects", async () => {
+    const agent = makeAgentForDebate({
+      researcher: "Claim.",
+      expert: "Plan.",
+      critic: "Objection!",
+      objection: "Objection!",
+      synth: "Verdict v1.",
+    });
+    const panel = new DebatePanel(
+      [
+        makeDebateAgent({ id: "researcher", role: "Researcher", goal: "Gather evidence." }),
+        makeDebateAgent({ id: "critic", role: "Critic", goal: "Object.", critic: true }),
+        makeDebateAgent({ id: "synth", role: "Synthesizer", goal: "Decide.", synthesis: true }),
+      ],
+      agent,
+    );
+    // Max rounds 1 with objections on every round keeps the panel unsettled.
+    const result = await panel.run("Topic?", { maxRounds: 1 });
+    expect(result.stabilized).toBe(false);
+    expect(result.rounds).toBe(1);
+    expect(phasesOf(result).includes("objection")).toBe(true);
+  });
+
+  function phasesOf(result: { transcript: { phase: string }[] }): string[] {
+    return result.transcript.map((t) => t.phase);
+  }
+
+  it("debate panel: round_robin strategy gives every agent one turn per round", async () => {
+    const agent = makeAgentForDebate({
+      alice: "alice says hi",
+      bob: "bob says hello",
+    });
+    const panel = new DebatePanel(
+      [
+        makeDebateAgent({ id: "alice", role: "Alice", goal: "Speak." }),
+        makeDebateAgent({ id: "bob", role: "Bob", goal: "Speak." }),
+      ],
+      agent,
+    );
+    const result = await panel.run("T", { strategy: "round_robin", maxRounds: 2 });
+    expect(result.transcript.length).toBe(4);
+    expect(result.transcript[0].speaker).toBe("alice");
+    expect(result.transcript[1].speaker).toBe("bob");
+    expect(result.transcript[2].round).toBe(2);
+    expect(result.verdict).toBe("bob says hello");
+  });
+
+  it("debate panel: moderator strategy lets the LLM manager select speakers", async () => {
+    let callIndex = 0;
+    const order = ["bob", "alice", "END"] as string[];
+    const agent = makeAgentForDebate({
+      alice: "alice speaks",
+      bob: "bob speaks",
+    });
+    const origChat = agent.chat;
+    agent.chat = async (msg: string) => {
+      if (msg.toLowerCase().includes("reply with only the id")) {
+        return order[callIndex++];
+      }
+      return origChat(msg);
+    };
+    const panel = new DebatePanel(
+      [
+        makeDebateAgent({ id: "manager", role: "Manager", goal: "Select speakers." }),
+        makeDebateAgent({ id: "alice", role: "Alice", goal: "Speak." }),
+        makeDebateAgent({ id: "bob", role: "Bob", goal: "Speak." }),
+      ],
+      agent,
+    );
+    const result = await panel.run("T", { strategy: "moderator", maxRounds: 3 });
+    const speakers = result.transcript.map((t) => t.speaker);
+    expect(speakers).toEqual(["bob", "alice"]);
+    // Manager returned END → chat terminated with no third speaker.
+    expect(result.transcript.length).toBe(2);
+  });
+
+  it("debate panel: emits typed debate events on the event stream", async () => {
+    const agent = makeAgentForDebate({
+      a: "a speaks",
+      b: "b speaks",
+    });
+    const panel = new DebatePanel(
+      [
+        makeDebateAgent({ id: "a", role: "A", goal: "Speak." }),
+        makeDebateAgent({ id: "b", role: "B", goal: "Speak." }),
+      ],
+      agent,
+    );
+    const events: AgentEvent[] = [];
+    agent.on("debate", (e) => events.push(e));
+    await panel.run("Topic", { strategy: "round_robin", maxRounds: 1, sessionId: "p1" });
+    expect(events.length).toBe(2);
+    expect(events[0].debate?.topic).toBe("Topic");
+    expect(events[0].debate?.round).toBe(1);
+    expect(events[0].debate?.phase).toBe("position");
+    expect(events[0].debate?.speaker).toBe("a");
+    expect(events[0].debate?.message).toBe("a speaks");
+    expect(events[0].sessionId).toBe("p1");
+  });
+
+  it("debate panel: rejects duplicate ids and <2 participants", () => {
+    const agent = makeAgentForDebate({ a: "a", b: "b" });
+    expect(() => new DebatePanel([makeDebateAgent({ id: "a", role: "A", goal: "G" })], agent)).toThrow("at least two");
+    expect(
+      () =>
+        new DebatePanel(
+          [makeDebateAgent({ id: "a", role: "A", goal: "G" }), makeDebateAgent({ id: "a", role: "B", goal: "G2" })],
+          agent,
+        ),
+    ).toThrow("unique ids");
+  });
+
+  it("debate panel: abort signal stops between rounds, never mid-turn", async () => {
+    const agent = makeAgentForDebate({ a: "a", b: "b" });
+    const panel = new DebatePanel(
+      [
+        makeDebateAgent({ id: "a", role: "A", goal: "Speak." }),
+        makeDebateAgent({ id: "b", role: "B", goal: "Speak." }),
+      ],
+      agent,
+    );
+    const ac = new AbortController();
+    ac.abort();
+    const result = await panel.run("T", { strategy: "round_robin", maxRounds: 10, signal: ac.signal });
+    expect(result.transcript.length).toBe(0);
+  });
+
+  it("crew: sequential process chains task outputs with roles", async () => {
+    const agent = makeAgentForDebate({ researcher: "facts!", expert: "plan!" });
+    const crew = new Crew(
+      [
+        { id: "researcher", role: "Researcher", goal: "Gather facts." },
+        { id: "expert", role: "Expert", goal: "Make a plan." },
+      ],
+      agent,
+    );
+    const result = await crew.run([
+      { role: "researcher", description: "Research X", expectedOutput: "Facts" },
+      { role: "expert", description: "Plan Y", expectedOutput: "Steps" },
+    ], { process: "sequential" });
+    expect(result.results[0]).toBe("facts!");
+    expect(result.results[1]).toBe("plan!");
+    expect(result.output).toBe("plan!");
+  });
+
+  it("crew: hierarchical process has the manager summarize", async () => {
+    const agent = makeAgentForDebate({ manager: "crew summary!", worker: "worker output" });
+    const crew = new Crew(
+      [
+        { id: "manager", role: "Manager", goal: "Summarize." },
+        { id: "worker", role: "Worker", goal: "Do work." },
+      ],
+      agent,
+    );
+    const result = await crew.run(
+      [{ role: "worker", description: "Task 1", expectedOutput: "Output" }],
+      { process: "hierarchical" },
+    );
+    expect(result.results[0]).toBe("worker output");
+    expect(result.output).toBe("crew summary!");
+  });
+
+  it("crew: validates role references and empty inputs", async () => {
+    const agent = makeAgentForDebate({ a: "a" });
+    const crew = new Crew([{ id: "a", role: "A", goal: "G" }], agent);
+    await expect(crew.run([{ role: "ghost", description: "D", expectedOutput: "E" }])).rejects.toThrow("unknown role");
+    await expect(crew.run([])).rejects.toThrow("at least one task");
+    expect(() => new Crew([], agent)).toThrow("at least one agent");
+  });
+});
+
+describe("v0.8.0 — observability sinks", () => {
+  const baseEvent = (type: AgentEvent["type"], extra: Partial<AgentEvent> = {}): AgentEvent =>
+    ({ type, sessionId: "obs-test", ...extra } as AgentEvent);
+
+  it("pipe() forwards every event type to the sink", () => {
+    const received: AgentEvent[] = [];
+    const sink: EventSink = { onEvent: (e) => received.push(e) };
+    const agent = new FakeEmitter();
+    const unsub = pipe(agent, sink);
+    agent.emit(baseEvent("content", { content: "hello" }));
+    agent.emit(baseEvent("usage", { usage: { promptTokens: 1, completionTokens: 2, model: "m" } }));
+    agent.emit(baseEvent("graphStep", { graphStep: { node: "n", writes: {}, step: 1 } }));
+    agent.emit(baseEvent("debate", { debate: { topic: "t", round: 1, phase: "position", speaker: "s", message: "m" } }));
+    expect(received.length).toBe(4);
+    expect(received[2].graphStep?.node).toBe("n");
+    unsub();
+    agent.emit(baseEvent("finish"));
+    expect(received.length).toBe(4); // unsubscribed
+  });
+
+  it("JsonFileSink buffers NDJSON and flushes on close", async () => {
+    const written: string[] = [];
+    vi.spyOn(env, "writeTextFile").mockImplementation(async (_p, content: string) => {
+      written.push(content);
+    });
+    const sink = new JsonFileSink("/tmp/obs.ndjson");
+    sink.onEvent(baseEvent("content", { content: "c1" }));
+    sink.onEvent(baseEvent("content", { content: "c2" }));
+    await sink.flush();
+    expect(written.length).toBe(1);
+    const lines = written[0].split("\n").filter(Boolean);
+    expect(lines.length).toBe(2);
+    expect(JSON.parse(lines[0] as string).content).toBe("c1");
+    expect(JSON.parse(lines[1] as string).content).toBe("c2");
+    sink.close();
+    vi.restoreAllMocks();
+  });
+
+  it("LangSmithExporter: usage+content+finish emit root, llm, and session runs", async () => {
+    const sent: RunBatch[] = [];
+    const exporter = new LangSmithExporter(
+      { apiKey: "ls-key", projectId: "proj-1", batchSize: 1, flushIntervalMs: 60_000 },
+      async (_url, init) => {
+        sent.push(JSON.parse(String(init?.body)) as RunBatch);
+        return new Response(null, { status: 200 });
+      },
+    );
+    exporter.onEvent(baseEvent("usage", { usage: { promptTokens: 10, completionTokens: 5, model: "gpt-5" } }));
+    exporter.onEvent(baseEvent("content", { content: "hello " }));
+    exporter.onEvent(baseEvent("content", { content: "world" }));
+    exporter.onEvent(baseEvent("finish", { finishReason: "stop" }));
+    await exporter.flush();
+    // Rapid events batch together: the in-flight dedupe groups records that
+    // arrive faster than the network round-trip into one ingest call, then
+    // flushes the rest in a second call (root+llm-open, llm-close+session-close).
+    expect(sent.length).toBe(2);
+    const names = sent.map((b) => (b as unknown as RunRecordFull[]).map((r) => r.name));
+    expect(names).toEqual([
+      ["session:obs-test", "llm"],
+      ["llm", "session:obs-test"],
+    ]);
+    const root = (sent[0] as unknown as RunRecordFull[])[0];
+    const llmOpen = (sent[0] as unknown as RunRecordFull[])[1];
+    const llmClose = (sent[1] as unknown as RunRecordFull[])[0];
+    const sessionClose = (sent[1] as unknown as RunRecordFull[])[1];
+    expect(llmOpen.run_type).toBe("llm");
+    expect(llmOpen.parent_run_id).toBe(root.id);
+    expect(llmOpen.dotted_order?.startsWith(root.dotted_order ?? "")).toBe(true);
+    // Content deltas accumulate into the closed llm run's outputs.
+    expect(llmClose.outputs).toEqual({
+      content: "hello world",
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    });
+    expect(llmClose.end_time).toBeTruthy();
+    expect(sessionClose.end_time).toBeTruthy();
+    expect(sessionClose.outputs).toEqual({ finishReason: "stop" });
+    // Flush the buffered content accumulation check separately below.
+    exporter.close();
+  });
+
+  it("LangSmithExporter: toolCallStart/toolCallEnd emit a child tool run with outputs", async () => {
+    const sent: RunBatch[] = [];
+    const exporter = new LangSmithExporter(
+      { apiKey: "ls-key", projectId: "proj-1", batchSize: 100, flushIntervalMs: 60_000 },
+      async (_url, init) => {
+        sent.push(JSON.parse(String(init?.body)) as RunBatch);
+        return new Response(null, { status: 200 });
+      },
+    );
+    exporter.onEvent(
+      baseEvent("toolCallStart", { toolCall: { id: "tc-1", name: "shell", args: { cmd: "ls" } } }),
+    );
+    exporter.onEvent(
+      baseEvent("toolCallEnd", { toolResult: { tool_call_id: "tc-1", content: "file.txt", isError: true } }),
+    );
+    await exporter.flush();
+    // batchSize=100: all three records land in one call (root, tool-start, tool-end).
+    expect(sent.length).toBe(1);
+    const records = sent[0] as unknown as RunRecordFull[];
+    expect(records.length).toBe(3);
+    const [root, toolStart, toolEnd] = records;
+    expect(root.name).toBe("session:obs-test");
+    expect(toolEnd.run_type).toBe("tool");
+    expect(toolEnd.name).toBe("shell");
+    expect(toolEnd.outputs).toEqual({ content: "file.txt" });
+    expect(toolEnd.error).toBe("file.txt");
+    expect(toolEnd.parent_run_id).toBe(root.id);
+    // Tool run's dotted order chains under the root's dotted order.
+    expect(toolStart.parent_run_id).toBe(root.id);
+    exporter.close();
+  });
+
+  it("LangSmithExporter: error event closes the session run with the error message", async () => {
+    const sent: RunBatch[] = [];
+    const exporter = new LangSmithExporter(
+      { apiKey: "ls-key", projectId: "proj-1", batchSize: 100, flushIntervalMs: 60_000 },
+      async (_url, init) => {
+        sent.push(JSON.parse(String(init?.body)) as RunBatch);
+        return new Response(null, { status: 200 });
+      },
+    );
+    exporter.onEvent(baseEvent("error", { error: new Error("boom") }));
+    await exporter.flush();
+    expect(sent.length).toBe(1);
+    const records = sent[0] as unknown as RunRecordFull[];
+    expect(records.length).toBe(2);
+    const [root, err] = records;
+    expect(err.error).toBe("boom");
+    expect(err.end_time).toBeTruthy();
+    expect(err.trace_id).toBe(root.id);
+    exporter.close();
+  });
+
+  it("LangSmithExporter: sends x-api-key and defaults to api.smith.langchain.com", async () => {
+    let capturedUrl = "";
+    let capturedHeaders: Record<string, string> = {};
+    const exporter = new LangSmithExporter(
+      { apiKey: "secret-key", projectId: "proj-2" },
+      async (url, init) => {
+        capturedUrl = url;
+        capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+        return new Response(null, { status: 200 });
+      },
+    );
+    exporter.onEvent(baseEvent("finish"));
+    await exporter.flush();
+    expect(capturedUrl).toBe("https://api.smith.langchain.com/runs");
+    expect(capturedHeaders["x-api-key"]).toBe("secret-key");
+    exporter.close();
+  });
+
+  it("LangSmithExporter: a sink failure never breaks the agent loop", async () => {
+    const exporter = new LangSmithExporter(
+      { apiKey: "k", projectId: "p" },
+      async () => {
+        throw new Error("network down");
+      },
+    );
+    exporter.onEvent(baseEvent("error", { error: new Error("agent error") }));
+    // No throw propagates — the agent loop is unaffected.
+    await expect(exporter.flush()).resolves.toBeUndefined();
+    exporter.close();
+  });
+});
+

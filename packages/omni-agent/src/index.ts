@@ -81,3 +81,20 @@ export type {
 //    updateState attribution
 export { topicReducer, ephemeralReducer, command, send, isCommand } from "./graph.js";
 export type { Command, Send, RetryPolicy } from "./graph.js";
+
+// ── v0.8.0: CrewAI/AutoGen multi-agent role debate + LangSmith observability
+export { DebatePanel, Crew } from "./debate.js";
+export type {
+  DebateAgent,
+  DebateResult,
+  DebateTurn,
+  DebateOptions,
+  DebateEvent,
+  DebateStrategy,
+  CrewTask,
+  CrewAgent,
+  CrewProcess,
+  CrewRunResult,
+} from "./debate.js";
+export { pipe, ConsoleSink, JsonFileSink, WebhookSink, LangSmithExporter } from "./observe.js";
+export type { EventSink, LangSmithExporterOptions, WebhookSinkOptions } from "./observe.js";
