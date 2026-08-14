@@ -128,7 +128,55 @@ export type AgentEventType =
   | "delegateStart" | "delegateEnd"
   | "usage" // per-call token usage
   | "checkpoint" // checkpoint taken
-  | "plan"; // openCode plan mode: plan proposal awaiting host approval
+  | "plan" // openCode plan mode: plan proposal awaiting host approval
+  | "recurring"; // hermes /loop: a recurring run completed a cycle
+
+/** Payload for a completed recurring-run cycle (hermes /loop). */
+export interface RecurringEvent {
+  type: "recurring";
+  sessionId: string;
+  /** Recurring run id. */
+  runId: string;
+  /** Cycle number (1-based). */
+  cycle: number;
+  /** Final agent reply for this cycle. */
+  reply: string;
+  /** Whether this cycle backed off (self-pacing: reply unchanged). */
+  backedOff: boolean;
+  /** Next scheduled interval in ms (self-pacing) or fixed interval. */
+  nextIntervalMs: number;
+}
+
+/** Options for `OmniAgent.startRecurring()` (hermes `/loop` semantics). */
+export interface RecurringOptions {
+  /** Fixed interval in ms. Omit (or 0) together with `selfPace` for self-pacing. */
+  intervalMs?: number;
+  /**
+   * Hermes-style adaptive pacing: start fast, back off when consecutive
+   * replies converge, reset when output changes.
+   */
+  selfPace?: boolean;
+  /** Floor for self-pacing intervals (default 5000 ms). */
+  minIntervalMs?: number;
+  /** Ceiling for self-pacing intervals (default 15 * 60_000 ms). */
+  maxIntervalMs?: number;
+  /** Initial interval used by self-pacing before the first backoff (default 10_000 ms). */
+  baseIntervalMs?: number;
+  /** Session id for the recurring runs (one is minted if omitted). */
+  sessionId?: string;
+}
+
+/** Handle returned by `OmniAgent.startRecurring()`. */
+export interface RecurringRun {
+  /** Opaque id returned by `startRecurring`. */
+  id: string;
+  /** Current interval in ms. */
+  currentIntervalMs: number;
+  /** Number of cycles executed so far. */
+  cycles: number;
+  /** Whether the run is currently active. */
+  active: boolean;
+}
 
 export interface AgentEvent {
   type: AgentEventType;
@@ -141,6 +189,7 @@ export interface AgentEvent {
   usage?: { promptTokens: number; completionTokens: number; model: string };
   checkpoint?: { id: string; label?: string; files: number };
   plan?: { proposal: string; sessionId: string };
+  recurring?: { runId: string; cycle: number; reply: string; backedOff: boolean; nextIntervalMs: number };
   done?: boolean;
   finishReason?: "stop" | "tool_use" | "length" | "cancelled" | "error" | "guardrail_halt";
 }

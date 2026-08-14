@@ -44,3 +44,7 @@ export { loadPlugins } from "./plugins.js";
 export type { PluginModule, PluginMeta } from "./plugins.js";
 export { applyPatchTool, webFetchTool, makeVerifyTaskTool, makeCheckpointTool } from "./tools/registry.js";
 export { parsePatch } from "./tools/extended.js";
+
+// ── v0.5.0: hermes /loop + /steer + /undo as first-class SDK methods
+export { RecurringRunner, replySimilarity } from "./timer.js";
+export type { RecurringOptions, RecurringRun, RecurringEvent } from "./types.js";

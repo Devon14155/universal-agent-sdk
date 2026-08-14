@@ -1390,3 +1390,174 @@ describe("plan mode (openCode)", () => {
     expect(final).toBe("final");
   });
 });
+
+/* ───────────────────── v0.5.0: /loop + session commands ─────────────── */
+
+import { RecurringRunner, replySimilarity } from "../src/timer.js";
+import { OmniAgent } from "../src/agent.js";
+import * as fs from "fs/promises";
+
+describe("replySimilarity (self-pacing detector)", () => {
+  it("returns 1 for identical normalized replies", () => {
+    expect(replySimilarity("Nothing new in the inbox!", "nothing new in the inbox")).toBe(1);
+  });
+  it("returns high overlap for near-duplicates", () => {
+    expect(replySimilarity("All systems are operational. No anomalies found.", "All systems operational — no anomalies found today.")).toBeGreaterThan(0.7);
+  });
+  it("returns low overlap for changed content", () => {
+    expect(replySimilarity("Three new emails arrived from the design team.", "All systems are operational. No anomalies found.")).toBeLessThan(0.5);
+  });
+  it("handles empty inputs", () => {
+    expect(replySimilarity("", "")).toBe(1);
+    expect(replySimilarity("", "something")).toBe(0);
+  });
+});
+
+describe("RecurringRunner (hermes /loop + /heartbeat)", () => {
+  const makeAgent = () => {
+    let counter = 0;
+    return {
+      callCount: () => counter,
+      chatInThread: async (_id: string, prompt: string): Promise<string> => {
+        counter++;
+        return prompt.includes("ping") ? "pong" : `check ${counter}`;
+      },
+    };
+  };
+
+  it("runs on a fixed interval and emits recurring events with cycle info", async () => {
+    const agent = makeAgent();
+    const events: Array<{ cycle: number; nextIntervalMs: number; backedOff: boolean }> = [];
+    const recur = new RecurringRunner((e) => events.push(e));
+    const run = recur.start(agent as unknown as OmniAgent, "ping", { intervalMs: 60 });
+    await new Promise((r) => setTimeout(r, 260));
+    recur.stop(run.id);
+    expect(events.length).toBeGreaterThanOrEqual(2);
+    // First cycle never backs off (no prior reply to compare); subsequent
+    // cycles back off because the reply ("pong") never changes.
+    expect(events[0]?.backedOff).toBe(false);
+    expect(events.slice(1).every((e) => e.backedOff && e.nextIntervalMs >= 60)).toBe(true);
+    expect(events.every((e) => e.cycle > 0)).toBe(true);
+    expect(agent.callCount()).toBe(events.length);
+  });
+
+  it("self-pacing backs off when replies don't change", async () => {
+    const agent = makeAgent();
+    const events: Array<{ cycle: number; nextIntervalMs: number; backedOff: boolean }> = [];
+    const recur = new RecurringRunner((e) => events.push(e));
+    const run = recur.start(agent as unknown as OmniAgent, "steady check", {
+      selfPace: true,
+      baseIntervalMs: 100,
+      minIntervalMs: 100,
+      maxIntervalMs: 200,
+    });
+    await new Promise((r) => setTimeout(r, 420));
+    recur.stop(run.id);
+    expect(events.length).toBeGreaterThanOrEqual(2);
+    const intervals = events.map((e) => e.nextIntervalMs);
+    for (let i = 1; i < intervals.length; i++) expect(intervals[i]).toBeGreaterThanOrEqual(intervals[i - 1]);
+    expect(events.some((e) => e.backedOff)).toBe(true);
+    expect(Math.max(...intervals)).toBeLessThanOrEqual(200);
+  });
+
+  it("self-pacing resets to base when the reply changes", async () => {
+    const agent = makeAgent();
+    let cycle = 0;
+    agent.chatInThread = async () => {
+      cycle++;
+      return cycle % 3 === 0 ? "changed output entirely" : "steady check result";
+    };
+    const intervals: number[] = [];
+    const recur = new RecurringRunner((e) => intervals.push(e.nextIntervalMs));
+    const run = recur.start(agent as unknown as OmniAgent, "x", { selfPace: true, baseIntervalMs: 100, maxIntervalMs: 200 });
+    await new Promise((r) => setTimeout(r, 460));
+    recur.stop(run.id);
+    expect(intervals).toContain(100);
+  });
+
+  it("stop() deactivates the run and stopAll clears everything", () => {
+    const agent = makeAgent();
+    const recur = new RecurringRunner(() => undefined);
+    const a = recur.start(agent as unknown as OmniAgent, "a", { intervalMs: 60_000 });
+    recur.start(agent as unknown as OmniAgent, "b", { intervalMs: 60_000 });
+    expect(recur.list().length).toBe(2);
+    expect(recur.stop(a.id)).toBe(true);
+    expect(recur.stop("unknown")).toBe(false);
+    expect(recur.list().length).toBe(1);
+    recur.stopAll();
+    expect(recur.list().length).toBe(0);
+  });
+
+  it("stops cleanly when chat throws", async () => {
+    const agent = makeAgent();
+    agent.chatInThread = async () => {
+      throw new Error("provider unreachable");
+    };
+    const events: Array<{ cycle: number }> = [];
+    const recur = new RecurringRunner((e) => events.push(e));
+    const run = recur.start(agent as unknown as OmniAgent, "ping", { intervalMs: 60 });
+    await new Promise((r) => setTimeout(r, 200));
+    // The failure is surfaced through a final event, then the run deactivates
+    // so it never retries a broken provider silently.
+    expect(events.length).toBe(1);
+    expect(run.active).toBe(false);
+  });
+
+});
+
+describe("OmniAgent session commands (/undo /steer /recurring)", () => {
+  const baseConfig = (): OmniAgentConfig => ({
+    model: "openai:m",
+    apiKey: "k",
+    memory: { enabled: false },
+    instructions: "",
+    toolsets: ["universal"],
+  });
+
+  it("undo() removes the last exchange from a persisted thread", async () => {
+    const dir = "/tmp/omni-undo-" + process.pid;
+    await fs.rm(dir, { recursive: true, force: true });
+    const agent = await OmniAgent.create({ ...baseConfig() });
+    const tid = "undo-test-" + process.pid;
+    await agent.chatInThread(tid, "first question");
+    expect(await agent.undo(tid)).toBe(true);
+    // No user message remains after undoing the single exchange.
+    const msgs = await agent.getThreadStore().load(tid);
+    expect(msgs.filter((m) => m.role === "user").length).toBe(0);
+    expect(await agent.stopRecurring("nope")).toBe(false);
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it("undo() returns false for an empty thread", async () => {
+    const agent = await OmniAgent.create({ ...baseConfig() });
+    const tid = "undo-empty-" + process.pid;
+    expect(await agent.undo(tid)).toBe(false);
+    await fs.rm("/tmp/omni-undo-" + process.pid, { recursive: true, force: true });
+  });
+
+  it("steer() appends a steering note to the thread", async () => {
+    const agent = await OmniAgent.create({ ...baseConfig() });
+    const tid = "steer-test-" + process.pid;
+    await agent.chatInThread(tid, "original prompt");
+    await agent.steer(tid, "focus on the auth module");
+    const msgs = await agent.getThreadStore().load(tid);
+    expect(msgs.find((m) => m.role === "user" && m.content?.includes("Steering note: focus on the auth module"))).toBeTruthy();
+    await fs.rm("/tmp/omni-steer-" + process.pid, { recursive: true, force: true });
+  });
+
+  it("startRecurring/stopRecurring/listRecurring control runs and emit events", async () => {
+    const agent = await OmniAgent.create({ ...baseConfig() });
+    const events: number[] = [];
+    agent.on("recurring", (e) => events.push(e.cycle));
+    const run = agent.startRecurring("ping", { intervalMs: 60, sessionId: "loop-test" });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(agent.listRecurring().some((r) => r.id === run.id)).toBe(true);
+    expect(agent.stopRecurring(run.id)).toBe(true);
+    expect(agent.listRecurring().length).toBe(0);
+    const last = events.length;
+    await new Promise((r) => setTimeout(r, 150));
+    // No further cycles fire after stop.
+    expect(events.length).toBe(last);
+    expect(events.length).toBeGreaterThanOrEqual(1);
+  });
+});

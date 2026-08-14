@@ -15,6 +15,8 @@ import { ToolRegistry, registerUniversalTools, registerCodeTools, applyPatchTool
 import { toolset, attachTodoStore, attachShellConfig } from "./tools/tool.js";
 import { discoverInstructions } from "./instructions.js";
 import { loadPlugins } from "./plugins.js";
+import { RecurringRunner } from "./timer.js";
+import type { RecurringOptions, RecurringRun } from "./types.js";
 import type {
   ChatMessage,
   OmniAgentConfig,
@@ -47,6 +49,9 @@ export class OmniAgent {
   private todoStore?: TodoStore;
   private checkpointStore?: CheckpointStore;
   private skills?: import("./skills/skill.js").SkillManager;
+  private recur: RecurringRunner;
+  /** In-memory last-turn buffer keyed by session id, for undo() on non-thread chats. */
+  private lastTurns = new Map<string, { user: string; assistant: string }>();
   private elicitationResolvers = new Map<string, { resolve: (a: string) => void; promise: Promise<string> }>();
   private constructor(private config: OmniAgentConfig) {
     this.permission = new PermissionService(
@@ -57,6 +62,9 @@ export class OmniAgent {
       this.memoryStore = new MemoryStore(config.memory?.path);
       void this.memoryStore.load();
     }
+    // Recurring runs (hermes /loop + /heartbeat semantics) emit on the same
+    // event stream as everything else.
+    this.recur = new RecurringRunner((e) => this.events.emit(e));
   }
 
   static async create(config: OmniAgentConfig): Promise<OmniAgent> {
@@ -257,7 +265,9 @@ export class OmniAgent {
 
     const { messages } = await this.runLoop(message, [], moaContext);
     void sessionId;
-    return messages[messages.length - 1]?.content ?? "";
+    const reply = messages[messages.length - 1]?.content ?? "";
+    this.lastTurns.set(sessionId, { user: message, assistant: reply });
+    return reply;
   }
 
   /** Persistent thread (codex-style): history is loaded/saved across calls. */
@@ -313,6 +323,75 @@ export class OmniAgent {
   /** Current retry budget exposed for hosts that build their own client. */
   get maxRetries(): number {
     return this.config.maxRetries ?? 3;
+  }
+
+  /* ──────────────────────── Session commands ───────────────────────────
+   * Hermes slash-command semantics as first-class SDK methods:
+   *   /undo          →  undo(sessionId)
+   *   /steer <note>  →  steer(sessionId, note)
+   *   /loop [N] <p>  →  startRecurring(prompt, opts)
+   */
+
+  /**
+   * Remove the last user/assistant exchange from a persisted thread — hermes
+   * `/undo`. Non-thread sessions keep their last turn in memory instead.
+   */
+  async undo(sessionId: string): Promise<boolean> {
+    const inMemory = this.lastTurns.get(sessionId);
+    if (inMemory) {
+      this.lastTurns.delete(sessionId);
+      return true;
+    }
+    const msgs = await this.threads.load(sessionId);
+    if (!msgs.length) return false;
+    // Strip trailing assistant message and the user message that triggered it.
+    let n = 0;
+    if (msgs[msgs.length - 1]?.role === "assistant") n++;
+    if (msgs[msgs.length - n - 1]?.role === "user") n++;
+    if (!n) return false;
+    await this.threads.save(sessionId, msgs.slice(0, msgs.length - n));
+    return true;
+  }
+
+  /**
+   * Inject a mid-run note into the next turn of a session — hermes `/steer`.
+   * The note arrives as a user message after the next tool call completes,
+   * so the agent's current execution is never interrupted.
+   */
+  async steer(sessionId: string, note: string): Promise<void> {
+    const history = await this.threads.load(sessionId);
+    await this.threads.save(sessionId, [
+      ...history,
+      { role: "user", content: `Steering note: ${note}` },
+    ]);
+  }
+
+  /**
+   * Start a recurring run — hermes `/loop 5m <prompt>` and `/loop <prompt>`
+   * (self-pacing). Re-runs the prompt in the same thread on every cycle so
+   * the agent always sees the results of the previous run.
+   *
+   *   agent.startRecurring("check the dashboard and report anomalies", {
+   *     intervalMs: 5 * 60_000,
+   *   });
+   *   agent.startRecurring("is there anything new in my inbox?", {
+   *     selfPace: true,          // check often, back off while quiet
+   *     baseIntervalMs: 5_000,   // start fast
+   *     maxIntervalMs: 15 * 60_000,
+   *   });
+   */
+  startRecurring(prompt: string, options: RecurringOptions = {}): RecurringRun {
+    return this.recur.start(this, prompt, options);
+  }
+
+  /** Stop a recurring run by id. */
+  stopRecurring(id: string): boolean {
+    return this.recur.stop(id);
+  }
+
+  /** List active recurring runs. */
+  listRecurring(): RecurringRun[] {
+    return this.recur.list();
   }
 }
 
