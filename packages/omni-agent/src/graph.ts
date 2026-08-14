@@ -59,6 +59,29 @@ export const lastValueReducer = <T>(_prev: T, update: T): T => update;
 export const addReducer = (prev: number, update: number): number =>
   (prev ?? 0) + (typeof update === "number" ? update : 0);
 
+/**
+ * Ordered append-only channel (LangGraph `Topic(accumulate=True)`): each
+ * update (scalar or list) is flattened and appended in arrival order, with
+ * duplicates from the same update collapsed while preserving order.
+ */
+export const topicReducer = <T>(prev: T[], update: T | T[]): T[] => {
+  const items = Array.isArray(update) ? update : [update];
+  const base = prev ?? [];
+  const out = [...base];
+  for (const item of items) {
+    if (!out.includes(item)) out.push(item);
+  }
+  return out;
+};
+
+/**
+ * Ephemeral channel: accumulates like `lastValueReducer` across steps but is
+ * stripped from every checkpoint — it never persists (LangGraph
+ * `EphemeralValue` semantics). The in-memory run value is kept until the
+ * compiled graph returns; hosts must not rely on it across `run()` calls.
+ */
+export const ephemeralReducer = <T>(_prev: T, update: T): T => update;
+
 /** Channel map: name → reducer (undefined = overwrite). */
 export type Channels<S> = { [K in keyof S]?: Reducer<S[K]> };
 
@@ -159,10 +182,75 @@ export class InMemoryCheckpointer implements Checkpointer {
 
 /* ───────────────────────── StateGraph builder ───────────────────────── */
 
+/** Per-run node retry policy (LangGraph `RetryPolicy` equivalent). */
+export interface RetryPolicy {
+  maxAttempts?: number;
+  initialIntervalMs?: number;
+  backoffFactor?: number;
+  maxIntervalMs?: number;
+  jitter?: boolean;
+  /** Predicate accepting an error to retry on; defaults to retrying all errors. */
+  retryOn?: (err: unknown) => boolean;
+}
+
 export type NodeFn<S = Record<string, unknown>> = (
   state: S,
   ctx: { resumeValue?: unknown },
-) => Promise<Partial<S>> | Partial<S>;
+) => Promise<Partial<S> | Command<S>> | Partial<S> | Command<S>;
+
+/**
+ * Dynamic fan-out packet (LangGraph `Send`): when a node returns a command
+ * carrying one or more `Send`s, the target node executes once per send with
+ * that send's private input applied to a fork of the current state, and all
+ * resulting writes merge back through the channel reducers.
+ */
+export interface Send<S = Record<string, unknown>> {
+  /** Target node name. */
+  node: string;
+  /** Per-send input — merged into a fork of the current state. */
+  input: Partial<S>;
+}
+
+/**
+ * Control-flow return value for a node (LangGraph `Command`). Returning a
+ * `Command` replaces the plain partial-update return: `update` flows through
+ * reducers, `goto` selects the next node(s), `send` performs dynamic fan-out,
+ * and `finish` terminates the graph — any combination may be used.
+ *
+ *   g.addNode("router", async (state) =>
+ *     command({ update: { chosen: true }, goto: "expensive" }));
+ */
+export interface Command<S = Record<string, unknown>> {
+  /** State update applied through the channel reducers. */
+  update?: Partial<S>;
+  /** Next node(s) to execute — replaces the edge-derived successor set. */
+  goto?: string | string[];
+  /** Dynamic fan-out: run `send.node` once per entry with `send.input`. */
+  send?: Send<S> | Send<S>[];
+  /** Terminate the graph immediately (shortcut to END). */
+  finish?: boolean;
+}
+
+/** Build a control-flow return (shorthand for the plain object literal). */
+export function command<S = Record<string, unknown>>(c: Command<S>): Command<S> {
+  return c;
+}
+
+/** Build a dynamic fan-out packet (shorthand for the plain object literal). */
+export function send<S = Record<string, unknown>>(node: string, input: Partial<S>): Send<S> {
+  return { node, input };
+}
+
+/** Type guard distinguishing a Command return from a plain partial update. */
+export function isCommand<S extends Record<string, unknown>>(
+  ret: Partial<S> | Command<S>,
+): ret is Command<S> {
+  return (
+    typeof ret === "object" &&
+    ret !== null &&
+    ("goto" in ret || "send" in ret || "finish" in ret)
+  );
+}
 
 export interface RunConfig {
   /** Thread id — persists checkpoints on the checkpointer under this key. */
@@ -207,6 +295,12 @@ export class StateGraph<S extends Record<string, unknown> = Record<string, unkno
   readonly channels: Channels<S>;
   private nodes = new Map<string, NodeFn<S>>();
   private staticEdges = new Map<string, string[]>();
+  /**
+   * Waiting edges (LangGraph `add_edge([a, b], c)` fan-in): the target node
+   * executes only once all listed predecessors have completed. Stored as
+   * target → predecessor names.
+   */
+  private waitingEdges = new Map<string, string[]>();
   private conditionalEdges = new Map<
     string,
     { fn: (state: S) => string; mapping?: Record<string, string> }
@@ -227,9 +321,36 @@ export class StateGraph<S extends Record<string, unknown> = Record<string, unkno
     return this;
   }
 
-  addEdge(from: string, to: string): this {
-    if (from === END) throw new Error('Cannot add an edge from END.');
+  addEdge(from: string | string[], to: string): this {
     if (to === START) throw new Error('Cannot add an edge to START.');
+    if (to === END) {
+      // Edges into END are stored as static edges — they simply end the run.
+      const sources = Array.isArray(from) ? from : [from];
+      for (const s of sources) {
+        if (s === END) throw new Error('Cannot add an edge from END.');
+        this.staticEdges.set(s, [...(this.staticEdges.get(s) ?? []), END]);
+      }
+      return this;
+    }
+    if (Array.isArray(from)) {
+      // Multi-start (fan-in): target waits for ALL predecessors (waiting edge).
+      if (from.length === 0) throw new Error('addEdge([], target) requires at least one start node.');
+      for (const s of from) {
+        if (s === END) throw new Error('Cannot add an edge from END.');
+        if (s === to) throw new Error(`Node "${to}" cannot wait on itself.`);
+        // (A true self-loop works via `addEdge("x", "x")`; a waiting edge onto
+        // oneself is a logical impossibility since the target can never complete.)
+        // Fan-in: the target appears in each predecessor's static successors
+        // (so it enters successor computation) and `waitingEdges` enforces the
+        // all-of join (readyNext() filters until every predecessor finished).
+        this.waitingEdges.set(to, [...(this.waitingEdges.get(to) ?? []), s]);
+        this.staticEdges.set(s, [...(this.staticEdges.get(s) ?? []), to]);
+      }
+      return this;
+    }
+    if (from === END) throw new Error('Cannot add an edge from END.');
+    // Self-loops are permitted — `maxSteps` is the cycle guardrail (a node may
+    // deliberately re-enter itself, e.g. a retry loop the graph bounds).
     this.staticEdges.set(from, [...(this.staticEdges.get(from) ?? []), to]);
     return this;
   }
@@ -253,6 +374,21 @@ export class StateGraph<S extends Record<string, unknown> = Record<string, unkno
   }
 
   /**
+   * Chain nodes in sequence (LangGraph `add_sequence`): each node feeds the
+   * next. Returns the last node name so the chain can be wired further
+   * (e.g. `g.addEdge(g.addSequence(["a", "b", "c"]), END)`).
+   */
+  addSequence(names: string[]): string {
+    if (names.length < 2) {
+      throw new Error('addSequence requires at least two node names.');
+    }
+    for (let i = 0; i < names.length - 1; i++) {
+      this.addEdge(names[i] as string, names[i + 1] as string);
+    }
+    return names[names.length - 1] as string;
+  }
+
+  /**
    * Compile into a runnable graph. If `emit` is supplied, each completed
    * node step is emitted as a `graphStep` agent event (pass OmniAgent itself
    * for `emit: agent.emit` compatibility — emit(e: AgentEvent) is expected).
@@ -262,8 +398,21 @@ export class StateGraph<S extends Record<string, unknown> = Record<string, unkno
     maxSteps?: number;
     emit?: (e: AgentEvent) => void;
     agent?: OmniAgent;
+    /**
+     * Per-run node retry policy (LangGraph `RetryPolicy` field set):
+     * a transient node failure is retried with exponential backoff + jitter
+     * before being surfaced. Interrupt errors are never retried.
+     */
+    retryPolicy?: RetryPolicy;
   } = {}): CompiledGraph<S> {
     const maxSteps = opts.maxSteps ?? 100;
+    // Ephemeral channels: their keys persist across steps in-memory but are
+    // excluded from every checkpoint (never durable).
+    const ephemeralKeys = new Set(
+      Object.entries(this.channels)
+        .filter(([, r]) => r === (ephemeralReducer as Reducer))
+        .map(([k]) => k),
+    );
     return new CompiledGraph<S>(
       this.nodes,
       this.staticEdges,
@@ -272,6 +421,9 @@ export class StateGraph<S extends Record<string, unknown> = Record<string, unkno
       opts.checkpointer ?? new InMemoryCheckpointer(),
       maxSteps,
       opts.emit ?? opts.agent?.emit?.bind(opts.agent),
+      this.waitingEdges,
+      opts.retryPolicy,
+      ephemeralKeys,
     );
   }
 }
@@ -339,7 +491,59 @@ export class CompiledGraph<S extends Record<string, unknown> = Record<string, un
     readonly checkpointer: Checkpointer,
     private maxSteps: number,
     private emit?: (e: AgentEvent) => void,
+    /** Waiting/fan-in edges: target → predecessors (LangGraph `waiting_edges`). */
+    private waitingEdges: Map<string, string[]> = new Map(),
+    /** Per-run node retry policy. */
+    private retryPolicy?: RetryPolicy,
+    /** Channel keys that accumulate in-memory but never checkpoint. */
+    private ephemeralKeys: Set<string> = new Set(),
   ) {}
+
+  /* ── retry helper (LangGraph per-node retry_policy, applied to nodes) ── */
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  /**
+   * Execute a node with the configured retry policy. Interrupt errors are
+   * never retried (they are the durable pause path); everything else gets
+   * up to `maxAttempts` tries with exponential backoff + jitter.
+   */
+  private async runWithRetry(
+    fn: NodeFn<S>,
+    values: S,
+    ctx: { resumeValue?: unknown },
+  ): Promise<Partial<S> | Command<S>> {
+    const maxAttempts = this.retryPolicy?.maxAttempts ?? 1;
+    const retryOn = this.retryPolicy?.retryOn ?? (() => true);
+    let lastErr: unknown = undefined;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await fn(values, ctx);
+      } catch (err) {
+        if (isInterrupt(err)) throw err;
+        lastErr = err;
+        if (attempt >= maxAttempts || !retryOn(err)) throw err;
+        const initial = this.retryPolicy?.initialIntervalMs ?? 500;
+        const factor = this.retryPolicy?.backoffFactor ?? 2;
+        const cap = this.retryPolicy?.maxIntervalMs ?? 16000;
+        const raw = initial * Math.pow(factor, attempt - 1);
+        const interval = Math.min(raw, cap);
+        const jitter = this.retryPolicy?.jitter ?? true;
+        await this.sleep(jitter ? interval * (0.5 + Math.random() / 2) : interval);
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  }
+
+  /** Strip checkpoint-internal ephemeral keys from stored values. */
+  private stripEphemeral(values: Record<string, unknown>): Record<string, unknown> {
+    if (this.ephemeralKeys.size === 0) return values;
+    const copy = { ...values };
+    for (const k of this.ephemeralKeys) delete copy[k];
+    return copy;
+  }
 
   private emitEvent(e: AgentEvent): void {
     if (this.emit) this.emit(e);
@@ -401,7 +605,14 @@ export class CompiledGraph<S extends Record<string, unknown> = Record<string, un
     let values: S = (checkpoint ? this.valuesAt(checkpoint) : ({} as S)) as S;
     // Input checkpoint (LangGraph: source "input" with writes = the invocation input).
     if (!checkpoint) {
-      checkpoint = this.checkpoint(threadId, null, values, [START], input as Record<string, unknown>, "input");
+      checkpoint = this.checkpoint(
+        threadId,
+        null,
+        this.stripEphemeral(values as Record<string, unknown>),
+        [START],
+        input as Record<string, unknown>,
+        "input",
+      );
       // NOTE: the input checkpoint's stored writes are the raw invocation input,
       // matching LangGraph's "input" source semantics.
     }
@@ -492,14 +703,21 @@ export class CompiledGraph<S extends Record<string, unknown> = Record<string, un
           values = { ...(values as Record<string, unknown>), _resumeValue: undefined } as unknown as S;
         }
         let nodeWrites: Partial<S>;
+        let control: Command<S> | undefined;
         try {
-          nodeWrites = await fn(values, { resumeValue: ctxResumeValue });
+          const ret = await this.runWithRetry(fn, values, { resumeValue: ctxResumeValue });
+          if (isCommand(ret)) {
+            control = ret;
+            nodeWrites = (ret.update ?? ({} as Partial<S>)) as Partial<S>;
+          } else {
+            nodeWrites = ret;
+          }
         } catch (err) {
           if (isInterrupt(err)) {
             const pauseCp = this.checkpoint(
               threadId,
               checkpoint!.id,
-              values,
+              this.stripEphemeral(values as Record<string, unknown>),
               [nodeName],
               {} as Record<string, unknown>,
               "loop",
@@ -523,25 +741,77 @@ export class CompiledGraph<S extends Record<string, unknown> = Record<string, un
           throw err;
         }
         const updated = applyWrites(values, nodeWrites, this.channels);
+        // Command-driven next nodes: `goto` replaces the edge-derived set,
+        // `finish` shortcuts to END, and `send` performs dynamic fan-out.
+        let stepNext: string[];
+        if (control?.finish) {
+          stepNext = [];
+        } else if (control?.goto !== undefined) {
+          const targets = Array.isArray(control.goto) ? control.goto : [control.goto];
+          stepNext = targets.filter((t) => t !== END);
+        } else {
+          stepNext = this.readyNext(nodeName, updated, running);
+        }
         this.emitEvent({
           type: "graphStep",
           sessionId: this.sessionIdFor(threadId),
           graphStep: {
             node: nodeName,
-            writes: nodeWrites as Record<string, unknown>,
+            writes: {
+              ...(nodeWrites as Record<string, unknown>),
+              ...(control?.send !== undefined ? { _send: control.send } : {}),
+            },
             step: steps,
-            next: this.successors(nodeName, updated),
+            next: stepNext,
           },
         });
         checkpoint = this.checkpoint(
           threadId,
           checkpoint!.id,
-          updated,
-          this.successors(nodeName, updated),
+          this.stripEphemeral(updated as Record<string, unknown>),
+          stepNext,
           { [nodeName]: nodeWrites as Record<string, unknown> },
           "loop",
         );
         values = updated;
+
+        // Dynamic fan-out (LangGraph `Send`): run the target node once per
+        // packet with the packet's private input merged into a fork of the
+        // current state; every fork's writes merge back through reducers.
+        if (control?.send) {
+          const sends: Send<S>[] = Array.isArray(control.send) ? control.send : [control.send];
+          for (const s of sends) {
+            const targetFn = this.nodes.get(s.node);
+            if (!targetFn) {
+              throw new Error(`Command.send targets unknown node "${s.node}".`);
+            }
+            const forked = applyWrites(values, s.input, this.channels);
+            const fanOutWrites = await this.runWithRetry(targetFn, forked, { resumeValue: undefined });
+            if (isCommand(fanOutWrites)) {
+              // Nested control returns are not permitted inside fan-out.
+              throw new Error(
+                `Node "${s.node}" returned a Command inside a Send fan-out; return a plain update.`,
+              );
+            }
+            // Chain through reducers: current state → send input → fan-out writes.
+            const withInput = applyWrites(values, s.input, this.channels);
+            const merged = applyWrites(withInput, fanOutWrites, this.channels);
+            this.emitEvent({
+              type: "graphStep",
+              sessionId: this.sessionIdFor(threadId),
+              graphStep: { node: s.node, writes: fanOutWrites as Record<string, unknown>, step: steps, next: [] },
+            });
+            checkpoint = this.checkpoint(
+              threadId,
+              checkpoint!.id,
+              this.stripEphemeral(merged as Record<string, unknown>),
+              stepNext,
+              { [s.node]: fanOutWrites as Record<string, unknown> },
+              "loop",
+            );
+            values = merged;
+          }
+        }
       }
       next = checkpoint.next;
     }
@@ -570,6 +840,20 @@ export class CompiledGraph<S extends Record<string, unknown> = Record<string, un
 
   private successors(nodeName: string, state: S): string[] {
     return resolveNext(nodeName, state, this.staticEdges, this.conditionalEdges);
+  }
+
+  /**
+   * Ready successors of `nodeName` honoring waiting edges: a fan-in target is
+   * scheduled only when ALL its predecessors have completed in the current
+   * step (`completed` carries the just-finished node names).
+   */
+  private readyNext(nodeName: string, state: S, completed: string[]): string[] {
+    const base = this.successors(nodeName, state);
+    return base.filter((target) => {
+      const preds = this.waitingEdges.get(target);
+      if (!preds) return true; // plain edge — no waiting
+      return preds.every((p) => p === nodeName || completed.includes(p));
+    });
   }
 
   /* ── state inspection / mutation (LangGraph get_state / update_state) ── */
@@ -605,18 +889,20 @@ export class CompiledGraph<S extends Record<string, unknown> = Record<string, un
   async updateState(
     config: { threadId: string; checkpointId?: string },
     values: Partial<S>,
+    opts: { asNode?: string } = {},
   ): Promise<GraphCheckpoint> {
     const anchor = config.checkpointId
       ? await this.checkpointer.get(config.threadId, config.checkpointId)
       : await this.checkpointer.get(config.threadId);
     const prev = anchor ? (anchor.values as S) : ({} as S);
     const updated = applyWrites(prev, values, this.channels);
+    const asNode = opts.asNode ?? "__update_state__";
     return this.checkpoint(
       config.threadId,
       anchor?.id ?? null,
-      updated,
+      this.stripEphemeral(updated as Record<string, unknown>),
       anchor?.next ?? [],
-      anchor?.writes ?? {},
+      { [asNode]: values as Record<string, unknown>, ...(anchor?.writes ?? {}) },
       anchor?.source ?? "input",
     );
   }

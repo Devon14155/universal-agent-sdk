@@ -1394,6 +1394,7 @@ describe("plan mode (openCode)", () => {
 /* ───────────────────── v0.5.0: /loop + session commands ─────────────── */
 
 import { StateGraph, START, END, appendReducer, lastValueReducer, addReducer, interrupt, isInterrupt, applyWrites, llmNode, InMemoryCheckpointer } from "../src/graph.js";
+import { topicReducer, ephemeralReducer, command, send, isCommand } from "../src/graph.js";
 import { RecurringRunner, replySimilarity } from "../src/timer.js";
 import { OmniAgent } from "../src/agent.js";
 import * as fs from "fs/promises";
@@ -1909,6 +1910,242 @@ describe("v0.6.0 — StateGraph orchestration", () => {
       await expect(
         g.compile({ maxSteps: 50 }).run({}, { threadId: "ab-1", signal: ctrl.signal }),
       ).rejects.toThrow(/abort/i);
+    });
+  });
+});
+
+describe("v0.7.0 — LangGraph gap closure (fan-in, Command/Send, channels, retry, asNode)", () => {
+  describe("waiting/fan-in edges", () => {
+    it("target runs only after ALL predecessors complete (LangGraph waiting edges)", async () => {
+      type S = { from: string[]; joined: string };
+      const g = new StateGraph<S>({ channels: { from: appendReducer } as never });
+      const order: string[] = [];
+      g.addNode("a", async () => { order.push("a"); return { from: ["a"] } as Partial<S>; });
+      g.addNode("b", async () => { order.push("b"); return { from: ["b"] } as Partial<S>; });
+      g.addNode("join", async (state) => {
+        order.push("join");
+        return { joined: [...state.from].sort().join(",") } as Partial<S>;
+      });
+      g.addEdge(START, "a");
+      g.addEdge(START, "b");
+      g.addEdge(["a", "b"], "join");
+      g.addEdge("join", END);
+      const graph = g.compile();
+      const res = await graph.run({} as S, { maxSteps: 20 });
+      expect(res.interrupted).toBe(false);
+      expect(res.values.joined).toBe("a,b");
+      // join must come after both a and b
+      expect(order.indexOf("join")).toBeGreaterThan(order.indexOf("a"));
+      expect(order.indexOf("join")).toBeGreaterThan(order.indexOf("b"));
+    });
+    it("single-element list edge behaves like a normal edge", async () => {
+      type S = { x: string };
+      const g = new StateGraph<S>({});
+      g.addNode("a", async () => ({ x: "v" } as Partial<S>));
+      g.addNode("b", async () => ({} as Partial<S>));
+      g.addEdge(["a"], "b");
+      g.addEdge(START, "a");
+      g.addEdge("b", END);
+      const res = await g.compile().run({} as S, { maxSteps: 20 });
+      expect(res.values.x).toBe("v");
+      expect(res.next).toEqual([]);
+    });
+    it("addEdge validation: empty list, self-wait, edge from END", () => {
+      const g = new StateGraph({});
+      expect(() => g.addEdge([], "x")).toThrow();
+      expect(() => g.addEdge("a", START)).toThrow();
+      // Self-loops are permitted (maxSteps is the cycle guardrail); only
+      // waiting-on-oneself is a logical impossibility.
+      expect(() => g.addEdge(["a"], "a")).toThrow();
+      expect(() => g.addEdge(END, "a")).toThrow();
+    });
+    it("addSequence chains nodes and returns the last name", () => {
+      const g = new StateGraph({});
+      g.addNode("a", async () => ({} as never));
+      g.addNode("b", async () => ({} as never));
+      g.addNode("c", async () => ({} as never));
+      const last = g.addSequence(["a", "b", "c"]);
+      expect(last).toBe("c");
+      g.addEdge(START, "a");
+      g.addEdge("c", END);
+      // No error when wiring the returned last node to END.
+    });
+    it("addSequence rejects fewer than two nodes", () => {
+      expect(() => new StateGraph({}).addSequence(["a"])).toThrow();
+    });
+  });
+
+  describe("Command control returns", () => {
+    it("goto replaces the edge-derived next nodes", async () => {
+      type S = { log: string[]; mode: string };
+      const g = new StateGraph<S>({ channels: { log: appendReducer } as never });
+      g.addNode("route", async () =>
+        command<S>({ update: { log: ["routed"], mode: "fast" } as Partial<S>, goto: "fast" }));
+      g.addNode("slow", async () => ({} as Partial<S>));
+      g.addNode("fast", async (state) => ({ log: [`${state.mode}-done`] } as Partial<S>));
+      g.addEdge(START, "route");
+      g.addEdge("route", "slow"); // static edge exists but goto overrides
+      g.addEdge("fast", END);
+      g.addEdge("slow", END);
+      const res = await g.compile().run({} as S, { maxSteps: 20 });
+      expect(res.values.log).toEqual(["routed", "fast-done"]);
+      expect(res.next).toEqual([]);
+    });
+    it("finish terminates the graph immediately", async () => {
+      type S = { x: string };
+      const g = new StateGraph<S>({});
+      g.addNode("stop", async () => command<S>({ update: { x: "done" } as Partial<S>, finish: true }));
+      g.addNode("never", async () => ({ x: "bad" } as Partial<S>));
+      g.addEdge(START, "stop");
+      g.addEdge("stop", "never");
+      const res = await g.compile().run({} as S, { maxSteps: 20 });
+      expect(res.values.x).toBe("done");
+      expect(res.next).toEqual([]);
+    });
+    it("isCommand distinguishes Command from plain updates", () => {
+      expect(isCommand({ update: {}, goto: "x" })).toBe(true);
+      expect(isCommand({ send: send("n", {}) })).toBe(true);
+      expect(isCommand({ finish: true })).toBe(true);
+      expect(isCommand({ x: 1 })).toBe(false);
+    });
+  });
+
+  describe("Send dynamic fan-out", () => {
+    it("runs the target once per send with per-item input, merged through reducers", async () => {
+      type S = { results: string[] };
+      const g = new StateGraph<S>({ channels: { results: appendReducer } as never });
+      g.addNode("fan", async () =>
+        command<S>({
+          send: [send("worker", { results: ["from-item-1"] } as Partial<S>), send("worker", { results: ["from-item-2"] } as Partial<S>)],
+        }));
+      const seen: string[] = [];
+      g.addNode("worker", async (state) => {
+        seen.push(state.results[state.results.length - 1] as string);
+        return { results: ["done"] } as Partial<S>;
+      });
+      g.addEdge(START, "fan");
+      const res = await g.compile().run({} as S, { maxSteps: 20 });
+      expect(res.values.results).toEqual(["from-item-1", "done", "from-item-2", "done"]);
+      expect(seen.sort()).toEqual(["from-item-1", "from-item-2"]);
+    });
+    it("send targeting an unknown node throws", async () => {
+      const g = new StateGraph({});
+      g.addNode("fan", async () => command({ send: send("ghost", {} as never) }));
+      g.addEdge(START, "fan");
+      await expect(g.compile().run({} as never, { maxSteps: 20 })).rejects.toThrow(/unknown node/);
+    });
+    it("nested Command inside fan-out throws", async () => {
+      type S = { a: string };
+      const g = new StateGraph<S>({});
+      g.addNode("fan", async () => command<S>({ send: send("worker", {} as Partial<S>) }));
+      g.addNode("worker", async () => command<S>({ goto: "other" }));
+      g.addEdge(START, "fan");
+      await expect(g.compile().run({} as S, { maxSteps: 20 })).rejects.toThrow(/Command inside a Send/);
+    });
+  });
+
+  describe("channel varieties", () => {
+    it("topicReducer appends ordered and dedupes within the base", () => {
+      let state: string[] = [];
+      state = topicReducer(state, "a");
+      state = topicReducer(state, ["b", "c"]);
+      state = topicReducer(state, "a"); // duplicate of base — dropped
+      expect(state).toEqual(["a", "b", "c"]);
+      // duplicates from the same update collapse while order is preserved
+      expect(topicReducer([], ["x", "x", "y"])).toEqual(["x", "y"]);
+    });
+    it("ephemeral channel survives steps but never checkpoints", async () => {
+      type S = { durable: string; temp: string };
+      const g = new StateGraph<S>({ channels: { temp: ephemeralReducer } as never });
+      g.addNode("write", async () => ({ durable: "ok", temp: "gone-soon" } as Partial<S>));
+      g.addEdge(START, "write");
+      const cp = new InMemoryCheckpointer();
+      const graph = g.compile({ checkpointer: cp });
+      const res = await graph.run({} as S, { maxSteps: 20, threadId: "t" });
+      // In-memory value present for the run's lifetime.
+      expect(res.values.temp).toBe("gone-soon");
+      // But the stored checkpoint never carries the ephemeral key.
+      const stored = await cp.get("t");
+      expect(stored?.values.temp).toBeUndefined();
+      expect(stored?.values.durable).toBe("ok");
+    });
+  });
+
+  describe("retry policy", () => {
+    it("retries transient node failures with backoff", async () => {
+      let attempts = 0;
+      const g = new StateGraph({});
+      g.addNode("flaky", async () => {
+        attempts++;
+        if (attempts < 3) throw new Error("transient");
+        return { ok: "yes" } as never;
+      });
+      g.addEdge(START, "flaky");
+      g.addEdge("flaky", END);
+      const start = Date.now();
+      const res = await g
+        .compile({
+          retryPolicy: { maxAttempts: 3, initialIntervalMs: 10, backoffFactor: 2, jitter: false },
+        })
+        .run({} as never, { maxSteps: 20 });
+      expect(attempts).toBe(3);
+      // 2 retries × (10ms + 20ms) = ≥ 30ms of backoff elapsed
+      expect(Date.now() - start).toBeGreaterThanOrEqual(25);
+      expect(res.values.ok).toBe("yes");
+    });
+    it("retryOn filters which errors get retried", async () => {
+      const g = new StateGraph({});
+      g.addNode("fail", async () => {
+        throw Object.assign(new Error("do-not-retry"), { code: "PERM" });
+      });
+      g.addEdge(START, "fail");
+      const retryPolicy = {
+        maxAttempts: 3,
+        initialIntervalMs: 1,
+        retryOn: (err: unknown) => (err as { code?: string }).code !== "PERM",
+      };
+      await expect(
+        g.compile({ retryPolicy }).run({} as never, { maxSteps: 20 }),
+      ).rejects.toThrow(/do-not-retry/);
+    });
+    it("interrupts are never retried", async () => {
+      const g = new StateGraph({});
+      g.addNode("pause", async () => interrupt("approve?"));
+      g.addEdge(START, "pause");
+      const graph = g.compile({ retryPolicy: { maxAttempts: 5, initialIntervalMs: 1 } });
+      const res = await graph.run({} as never, { maxSteps: 20, threadId: "t" });
+      expect(res.interrupted).toBe(true);
+      await expect(graph.resume({ threadId: "t" }, "yes")).resolves.toBeDefined();
+    });
+    it("retries exhausted surfaces the last error", async () => {
+      const g = new StateGraph({});
+      g.addNode("always", async () => { throw new Error("boom"); });
+      g.addEdge(START, "always");
+      await expect(
+        g.compile({ retryPolicy: { maxAttempts: 2, initialIntervalMs: 1 } }).run({} as never, { maxSteps: 20 }),
+      ).rejects.toThrow(/boom/);
+    });
+  });
+
+  describe("updateState attribution", () => {
+    it("asNode tags the manual update in checkpoint writes", async () => {
+      const g = new StateGraph({});
+      g.addNode("a", async () => ({} as never));
+      g.addEdge(START, "a");
+      const cp = new InMemoryCheckpointer();
+      const graph = g.compile({ checkpointer: cp });
+      await graph.run({} as never, { maxSteps: 20, threadId: "t" });
+      await graph.updateState({ threadId: "t" }, { x: 1 } as never, { asNode: "host" });
+      const stored = await cp.get("t");
+      expect(stored?.writes.host).toEqual({ x: 1 });
+      expect(stored?.values.x).toBe(1);
+    });
+    it("default attribution uses __update_state__", async () => {
+      const cp = new InMemoryCheckpointer();
+      const g = new StateGraph({}).compile({ checkpointer: cp });
+      await g.updateState({ threadId: "t" }, { y: 2 } as never);
+      const stored = await cp.get("t");
+      expect(stored?.writes.__update_state__).toEqual({ y: 2 });
     });
   });
 });

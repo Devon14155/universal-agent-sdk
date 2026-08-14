@@ -75,3 +75,9 @@ export type {
   GraphRunResult,
   NodeFn,
 } from "./graph.js";
+
+// ── v0.7.0: LangGraph source audit — waiting/fan-in edges, Command/Send
+//    dynamic control flow, Topic/Ephemeral channels, node retry policy,
+//    updateState attribution
+export { topicReducer, ephemeralReducer, command, send, isCommand } from "./graph.js";
+export type { Command, Send, RetryPolicy } from "./graph.js";
