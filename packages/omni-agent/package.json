@@ -1,0 +1,56 @@
+{
+  "name": "@omni/agent",
+  "version": "0.1.0",
+  "description": "A universal, bring-your-own-key agentic SDK fusing the best of OpenAI Codex CLI, openCode, and OpenHermes \u2014 embeddable in any app, with any model.",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    },
+    "./browser": {
+      "types": "./dist-browser/browser.d.ts",
+      "import": "./dist-browser/browser.js"
+    }
+  },
+  "files": [
+    "dist",
+    "dist-browser",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsup src/index.ts --format esm,cjs --dts --clean",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "example": "tsx examples/node-chat.ts",
+    "lint": "tsc --noEmit",
+    "build:browser": "tsup src/browser.ts --format esm --dts --outDir dist-browser"
+  },
+  "keywords": [
+    "agent",
+    "agentic",
+    "ai",
+    "llm",
+    "function-calling",
+    "byok",
+    "universal-agent",
+    "tools",
+    "mcp",
+    "skills"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "tsup": "^8.5.1",
+    "tsx": "^4.23.12",
+    "typescript": "^5.4.0",
+    "vitest": "^1.6.1"
+  }
+}

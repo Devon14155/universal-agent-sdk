@@ -1,0 +1,31 @@
+/**
+ * Browser entry point for @omni/agent.
+ *
+ * This module excludes Node-only features (shell/exec tools, file I/O,
+ * disk-backed threads and memory) so the bundle works in any modern
+ * browser. Core agentic functionality — the tool loop, permissions,
+ * toolsets, subagents, skills, MCP bridges, and the event stream — is
+ * fully available.
+ */
+
+export { OmniAgent } from "./agent.js";
+export type { OmniAgentConfig } from "./types.js";
+export { AgentEvents } from "./events.js";
+export type { AgentEvent, AgentEventType } from "./types.js";
+export { tool, toolset, resolveToolsets, describeToolsets, getToolset } from "./tools/tool.js";
+export { ToolRegistry, registerUniversalTools } from "./tools/registry.js";
+export type { Tool, ToolSpec, ToolContext, ToolExecution, JsonSchemaObject, JsonSchema } from "./types.js";
+export { PermissionService } from "./permission.js";
+export type { ApprovalLevel, PermissionDecision, PermissionRequest } from "./types.js";
+export { HookRegistry } from "./hooks.js";
+export { SkillManager } from "./skills/skill.js";
+export type { SkillPack } from "./types.js";
+export { SubagentRegistry, subagent, buildSubagentPrompt, buildSubagentConfig } from "./subagent.js";
+export type { SubagentDef } from "./subagent.js";
+export { gatherAdvisory } from "./moa.js";
+export { compact, estimateTokens } from "./compaction.js";
+export { getProfile, listProviders, parseModelRef, registerCustomProvider } from "./providers/registry.js";
+export { loadMcpTools } from "./tools/mcp.js";
+export type { McpServerConfig } from "./tools/mcp.js";
+export { ProviderClientImpl, safeParse } from "./providers/client.js";
+export type { ProviderProfile, ProviderClient, CompletionChoice, CompletionRequest, ChatMessage, ToolCall, ToolResult } from "./types.js";

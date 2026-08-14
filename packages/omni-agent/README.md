@@ -1,0 +1,276 @@
+# @omni/agent — A Universal, Bring-Your-Own-Key Agent SDK
+
+**@omni/agent** is a framework-agnostic SDK that turns any OpenAI-compatible language model into a full agentic assistant, designed to be embedded as a plugin in any app — React, Vue, Svelte, Electron, Node, Bun, Deno, or the plain browser. You bring the API key; the SDK brings the agentic machinery: a tool-calling loop, a permission policy, named toolsets, subagent delegation, long-term memory, persistent threads, skill packs, a typed event stream, and a model-fallback chain.
+
+It is a synthesis of the best engineering from three open-source reference projects, distilled into a small, typed, embeddable TypeScript library:
+
+| Source project | Patterns adopted |
+| --- | --- |
+| [OpenAI Codex CLI](https://github.com/openai/codex) | The agentic tool-calling loop with a strict "conversation always ends on an assistant message" invariant; the approval-policy model (`--approval-mode` → `auto` / `ask` / `deny`); subagents with inherited-blocked-tool semantics; persistent conversation threads |
+| [openCode](https://github.com/opencode-ai/opencode) | A registry of provider profiles covering every major endpoint; a typed, subscribe-able event stream; permission gating with session and persistent grants; hook points (`preCall`, `postTool`, `onResponse`) |
+| [OpenHermes agent](https://github.com/NousResearch/hermes-agent) | Named composable toolsets; declarative provider profiles with quirks; the `delegate_task` tool for subagent dispatch; skill packs triggered by intent; long-term memory files; mixture-of-agents advisory review |
+
+## Quick start
+
+```bash
+pnpm add @omni/agent
+# or: npm install @omni/agent   /   yarn add @omni/agent
+```
+
+```ts
+import { OmniAgent } from "@omni/agent";
+
+// BYOK: your key, any OpenAI-compatible model.
+const agent = OmniAgent.create({
+  model: "openai:gpt-5",             // "provider:model" reference
+  apiKey: process.env.OPENAI_API_KEY, // required — we never store or relay it
+});
+
+const reply = await agent.chat("Plan a weekend trip to Kyoto with a $800 budget.");
+console.log(reply);
+```
+
+Model references use the `provider:model` format. The SDK ships profiles for the major endpoints, and you can add any other OpenAI-compatible service in one call:
+
+```ts
+registerCustomProvider({
+  name: "my-provider",
+  baseUrl: "https://api.example.com/v1",
+  authType: "api_key",
+  apiMode: "chat_completions",
+});
+const agent = OmniAgent.create({ model: "my-provider:custom-model", apiKey: "..." });
+```
+
+| Provider preset | Example reference |
+| --- | --- |
+| OpenAI | `openai:gpt-5` |
+| Anthropic | `anthropic:claude-sonnet-4-5` |
+| OpenRouter | `openrouter:nousresearch/hermes-3.5` |
+| Groq | `groq:llama-3.3-70b` |
+| xAI | `xai:grok-3` |
+| Fireworks | `fireworks:accounts/fireworks/models/qwen3-235b-a22b` |
+| Ollama (local) | `ollama:qwen3:8b` |
+| LM Studio (local) | `lmstudio:any-model-name` |
+| Anything compatible | `registerCustomProvider(...)` |
+
+## What the agent can do out of the box
+
+The default **"universal"** toolset makes the agent genuinely useful for anything — not just coding. It can track plans with a checklist (`todo`), ask you clarifying questions mid-turn (`clarify`, human-in-the-loop), search the web for research (`web_search`), do safe arithmetic (`calculate`), read and write text files (`read_file`, `write_file`), and remember facts across sessions (`memory`). Coding capabilities (`shell`, `execute_code`) live in the opt-in **"code"** toolset, so a generic assistant never gets shell access unless you explicitly grant it.
+
+```ts
+const agent = OmniAgent.create({
+  model: "openai:gpt-5",
+  apiKey,
+  toolsets: ["universal", "code"],          // opt-in powerful tools
+  permission: {
+    default: "ask",                          // codex-style approval policy
+    grants: { calculate: "auto", todo: "auto", web_search: "auto" },
+  },
+});
+```
+
+## Toolsets: compose capability like LEGO
+
+Toolsets are named bundles of tools that compose — the core idea from OpenHermes, made type-safe:
+
+```ts
+import { toolset, tool, resolveToolsets } from "@omni/agent";
+
+toolset(agent, "research", ["web_search", "todo", "calculate"]);
+toolset(agent, "files", ["read_file", "write_file"]);
+toolset(agent, "all", ["research", "files"], { description: "Full research + files capability." });
+
+// Build your own tools in seconds.
+tool(agent, {
+  name: "send_email",
+  description: "Send an email to a recipient.",
+  sensitivity: "unsafe",
+  parameters: {
+    type: "object",
+    properties: {
+      to: { type: "string" },
+      subject: { type: "string" },
+      body: { type: "string" },
+    },
+    required: ["to", "subject", "body"],
+  },
+  execute: async (args, ctx) => {
+    await myEmailService.send(args);
+    return { content: `Email sent to ${args.to}.` };
+  },
+});
+```
+
+Every tool declares a `sensitivity` (`safe` | `unsafe` | `dangerous`), which the permission service can act on automatically.
+
+## Permissions: the trust dial
+
+Borrowed from Codex's approval modes and openCode's grant system, permission decides what the agent may do without asking:
+
+```ts
+// At creation:
+permission: { default: "ask", grants: { todo: "auto", shell: "deny" } }
+
+// At runtime:
+agent.setPermission("web_search", "auto");   // auto | ask | deny
+agent.autoApprove("calculate");
+```
+
+## Subagents: delegate like Hermes
+
+Register specialist agents and the agent dispatches work with the built-in `delegate_task` tool. Children automatically inherit the parent's blocked tools (no delegation, no clarification, no memory writes by default), so subagents stay focused:
+
+```ts
+agent.registerSubagent({
+  name: "researcher",
+  instructions: "Research thoroughly. Verify every claim with web_search.",
+  toolsets: ["research"],
+});
+agent.registerSubagent({
+  name: "writer",
+  instructions: "Draft, revise once, deliver final prose.",
+  blockTools: ["shell"],
+});
+```
+
+## Long-term memory, threads, and context budget
+
+The agent keeps a small key/value memory (the OpenHermes MEMORY.md pattern) that persists to disk and is injected into prompts automatically. Conversations are stored as threads (the Codex pattern) and the context is auto-summarized past your token budget:
+
+```ts
+const agent = OmniAgent.create({
+  model: "openai:gpt-5",
+  apiKey,
+  memory: { enabled: true, path: ".omni-memory.json" },
+  maxContextTokens: 64_000,
+});
+
+// Continue a conversation:
+const reply = await agent.chatInThread("trip-planning", "Also book a hotel near the station.");
+console.log(await agent.listThreads());
+```
+
+## Mixture of agents: advisory review
+
+For high-stakes answers, fan out to extra models for a second opinion before the final reply — OpenHermes MoA in one config line:
+
+```ts
+moa: { enabled: true, models: ["anthropic:claude-sonnet-4-5", "groq:llama-3.3-70b"] }
+```
+
+## A typed event stream
+
+Subscribe to everything the agent does — the openCode event-model, exposed both on `OmniAgent` and via the standalone `AgentEvents` class:
+
+```ts
+agent.on("content", (e) => streamToUI(e.content));            // text deltas
+agent.on("toolCallStart", (e) => showSpinner(e.toolCall.name));
+agent.on("toolCallEnd", (e) => showResult(e.toolResult.content));
+agent.on("elicitation", (e) => askUser(e.question));          // clarify questions
+agent.on("finish", (e) => log(e.finishReason));               // stop | length | cancelled | error | guardrail_halt
+```
+
+And hook into the loop itself:
+
+```ts
+agent.hook("preCall", (ctx) => { ctx.setMessages(injectCustomContext(ctx.messages)); });
+agent.hook("onResponse", (ctx) => ctx.setContent(censor(ctx.content)));
+```
+
+## MCP: plug in external tool servers
+
+Mount any Model Context Protocol server as agent tools:
+
+```ts
+import { loadMcpTools } from "@omni/agent";
+
+// From a command (Node only):
+loadMcpTools(agent, { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "/home"] });
+// Or from a URL:
+loadMcpTools(agent, { url: "https://mcp.example.com/sse" });
+```
+
+## Browser usage
+
+The SDK ships a browser-only build (`@omni/agent/browser`) that strips out Node features (shell, file I/O, disk threads/memory) while keeping the full agent loop, tools, permissions, subagents, skills, and MCP-over-URL. Your key never leaves the tab — it goes straight from the user's browser to the model endpoint:
+
+```html
+<script type="module">
+  import { OmniAgent } from "@omni/agent/browser";
+  const agent = OmniAgent.create({ model: "openai:gpt-5", apiKey: apiKeyFromUserInput });
+  agent.on("content", (e) => render(e.content));
+  const reply = await agent.chat("Summarize today's news");
+</script>
+```
+
+See `examples/browser/index.html` for a working single-file demo. In a browser you can inject a custom ID generator with `setUuid(() => nanoid())` if `globalThis.crypto` is unavailable.
+
+## Full example: a chat assistant in 40 lines
+
+```ts
+import { OmniAgent } from "@omni/agent";
+import { createInterface } from "node:readline";
+
+const agent = OmniAgent.create({
+  model: "openai:gpt-5",
+  apiKey: process.env.OPENAI_API_KEY,
+  toolsets: ["universal", "code"],
+  permission: { default: "ask", grants: { calculate: "auto", todo: "auto" } },
+});
+
+agent.registerSubagent({ name: "researcher", instructions: "Verify claims with web_search." });
+agent.on("elicitation", (e) => rl.question(`? ${e.question} → `, (a) => agent.answerElicitation(e.sessionId, a)));
+
+const rl = createInterface({ input: process.stdin, output: process.stdout });
+const ask = () => rl.question("> ", async (q) => {
+  console.log("🤖", await agent.chat(q, { sessionId: "main" }));
+  ask();
+});
+ask();
+```
+
+See `examples/node-chat.ts` for the interactive demo (run with `pnpm run example`).
+
+## How it works
+
+The engine is an agent loop with a hard invariant: **the conversation always ends on an assistant message**, so the final text handed to your app is never a stray tool result. Each iteration sends the message history plus the enabled tool specs, dispatches tool calls through the permission gate (with hermes-style interception of `clarify` and `delegate_task`), appends results, and repeats until the model answers directly. On any provider failure it tries the next model in `fallbackModels`; past `maxContextTokens` it compresses the history via a summary call; and `signal.aborted` cleanly sets the finish reason to `cancelled`.
+
+## API reference
+
+| Surface | What it does |
+| --- | --- |
+| `OmniAgent.create(config)` | Build an agent. Config: `model`, `apiKey`, `baseUrl`, `instructions`, `toolsets`, `fallbackModels`, `maxIterations`, `permission`, `memory`, `maxContextTokens`, `moa`, `signal` |
+| `agent.chat(message, { sessionId })` | Run one agentic turn; returns the final assistant text |
+| `agent.chatInThread(id, message)` | Run a turn appended to a persisted thread |
+| `agent.listThreads()` | List persisted conversation ids |
+| `agent.registerTool(t)` / `agent.registerSubagent(def)` | Extend capability |
+| `agent.setPermission(name, level)` / `agent.autoApprove(name)` | Runtime permission control |
+| `agent.answerElicitation(sessionId, answer)` | Answer a `clarify` question |
+| `agent.on(event, fn)` / `agent.hook(name, fn)` | Events and hooks (unsubscribable) |
+| `tool(...)` / `toolset(agent, name, tools, opts)` | Define tools and toolsets |
+| `resolveToolsets(names, registry)` | Resolve composed toolset names to tool names |
+| `getProfile` / `listProviders` / `registerCustomProvider` | Provider registry |
+| `loadMcpTools(agent, cfg)` | Mount MCP servers (Node-only for command-based servers) |
+| `gatherAdvisory(...)` | Standalone MoA review |
+| `compact(messages, client, model)` / `estimateTokens(messages)` | Context compaction utilities |
+
+## Development
+
+```bash
+git clone <repo> && cd packages/omni-agent
+pnpm install
+pnpm run lint        # typecheck
+pnpm run test        # 43 tests
+pnpm run build       # ESM + CJS + .d.ts
+pnpm run build:browser
+pnpm run example     # interactive chat demo (set OMNI_API_KEY and OMNI_MODEL)
+```
+
+## Philosophy
+
+The agent is universal on purpose. Codex proved that agentic loops, approval policies, and subagents are the right architecture; openCode proved that a multi-provider registry and typed events make that architecture portable; OpenHermes proved that toolsets, skills, delegation, and advisory review make an agent genuinely general. **@omni/agent** is all three, in a package small enough to drop into any product — with the user's own key, pointing at the model of their choice.
+
+## License
+
+MIT

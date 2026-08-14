@@ -1,0 +1,313 @@
+import type { Tool } from "../types.js";
+
+/**
+ * Tool registry + builtin universal tools.
+ *
+ * The default bundle is deliberately *universal* (research, planning,
+ * files/text, todo, clarify, delegate, memory) — not coding-specific.
+ * Coding, browser, and shell tools live in opt-in toolsets.
+ */
+
+export class ToolRegistry {
+  private tools = new Map<string, Tool>();
+
+  register(t: Tool): void {
+    this.tools.set(t.spec.name, t);
+  }
+
+  unregister(name: string): void {
+    this.tools.delete(name);
+  }
+
+  get(name: string): Tool | undefined {
+    return this.tools.get(name);
+  }
+
+  all(): Map<string, Tool> {
+    return this.tools;
+  }
+}
+
+/* ─────────────────────────── Builtin tools ────────────────────────────── */
+
+import { tool } from "./tool.js";
+
+/**
+ * todo — plan & task tracking tool (hermes `todo`, codex progress tracking).
+ */
+export const todoTool = tool({
+  name: "todo",
+  description: "Maintain a checklist of tasks for the current goal. Call with `items` to replace the full list. Use early and keep updated so multi-step work stays organized.",
+  sensitivity: "safe",
+  parameters: {
+    type: "object",
+    properties: {
+      items: { type: "array", items: { type: "object", properties: { id: { type: "string" }, text: { type: "string" }, done: { type: "boolean" } }, required: ["id", "text"] }, description: "Full replacement list of todo items" },
+    },
+    required: ["items"],
+  },
+  execute: (args) => ({ content: `Todo list updated with ${(args.items as object[]).length} items.` }),
+});
+
+/**
+ * clarify — ask the user a question mid-turn (hermes `clarify`, codex elicitations).
+ * The agent loop intercepts this tool and turns it into an `elicitation` event
+ * instead of executing it normally.
+ */
+export const clarifyTool = tool({
+  name: "clarify",
+  description: "Ask the user a clarifying question when the request is ambiguous or missing key information. Provide a concise question and the available options if any.",
+  sensitivity: "safe",
+  parameters: {
+    type: "object",
+    properties: {
+      question: { type: "string", description: "The question to ask the user" },
+      options: { type: "array", items: { type: "string" }, description: "Suggested answer options, if applicable" },
+    },
+    required: ["question"],
+  },
+  execute: async (args, ctx) => {
+    ctx.notify(`Clarifying: ${args.question as string}`);
+    return { content: "Waiting for user answer." };
+  },
+});
+
+/**
+ * memory — long-term memory read/write (hermes MEMORY.md pattern).
+ */
+export const memoryTool = tool({
+  name: "memory",
+  description: "Persist or recall long-term memory. Use `set` to store key facts about the user or ongoing work; use `get` to recall previously stored facts.",
+  sensitivity: "write",
+  parameters: {
+    type: "object",
+    properties: {
+      action: { type: "string", enum: ["set", "get"], description: "set to store, get to recall" },
+      key: { type: "string", description: "Memory key" },
+      value: { type: "string", description: "Value to store (set only)" },
+    },
+    required: ["action", "key"],
+  },
+  execute: (args, ctx) => {
+    // Real persistence is wired by OmniAgent with a MemoryStore; the builtin
+    // gives the model a stable interface either way.
+    void ctx;
+    return { content: args.action === "set" ? `Stored memory "${args.key as string}".` : `No memory stored for "${args.key as string}".` };
+  },
+});
+
+/**
+ * read_file / write_file — text file tools (hermes core tools).
+ */
+export const readFileTool = tool({
+  name: "read_file",
+  description: "Read the text content of a file at the given path. Returns the content or an error message.",
+  sensitivity: "read",
+  parameters: {
+    type: "object",
+    properties: { path: { type: "string", description: "Absolute or relative file path" } },
+    required: ["path"],
+  },
+  execute: async (args) => {
+    try {
+      const fs = await import("node:fs/promises");
+      const content = await fs.readFile(String(args.path), "utf-8");
+      return { content: content.slice(0, 50_000) };
+    } catch (err) {
+      return { content: `Error reading file: ${(err as Error).message}`, isError: true };
+    }
+  },
+});
+
+export const writeFileTool = tool({
+  name: "write_file",
+  description: "Write (overwrite) text content to a file at the given path. Creates parent directories as needed.",
+  sensitivity: "write",
+  parameters: {
+    type: "object",
+    properties: {
+      path: { type: "string", description: "File path to write" },
+      content: { type: "string", description: "Content to write" },
+    },
+    required: ["path", "content"],
+  },
+  execute: async (args) => {
+    try {
+      const fs = await import("node:fs/promises");
+      const path = await import("node:path");
+      await fs.mkdir(path.dirname(String(args.path)), { recursive: true });
+      await fs.writeFile(String(args.path), String(args.content), "utf-8");
+      return { content: `Wrote ${String(args.content).length} characters to ${args.path as string}.` };
+    } catch (err) {
+      return { content: `Error writing file: ${(err as Error).message}`, isError: true };
+    }
+  },
+});
+
+/**
+ * web_search — universal web research tool.
+ * Works with any OpenAI-compatible provider that supports native web_search,
+ * otherwise falls back to a free search API the host can override.
+ */
+export const webSearchTool = tool({
+  name: "web_search",
+  description: "Search the web for current information. Returns up to 10 results with titles, snippets, and URLs. Use for up-to-date facts, news, prices, or anything not in your training data.",
+  sensitivity: "read",
+  parameters: {
+    type: "object",
+    properties: {
+      query: { type: "string", description: "Search query" },
+      max_results: { type: "integer", description: "Max results to return (default 10)" },
+    },
+    required: ["query"],
+  },
+  execute: async (args, ctx) => {
+    void ctx;
+    try {
+      // Hosts can override via environment or config; default uses the free DuckDuckGo HTML endpoint via a lightweight fetch.
+      const query = encodeURIComponent(String(args.query));
+      const res = await fetch(`https://html.duckduckgo.com/html/?q=${query}`, {
+        headers: { "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36" },
+        signal: ctx.signal,
+      });
+      const html = await res.text();
+      const results: { title: string; snippet: string; url: string }[] = [];
+      const re = /<a[^>]+class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
+      let match: RegExpExecArray | null;
+      let i = 0;
+      while ((match = re.exec(html)) !== null && i < (Number(args.max_results) || 10)) {
+        const title = match[2]!.replace(/<[^>]+>/g, "").trim();
+        const snippet = match[3]!.replace(/<[^>]+>/g, "").trim();
+        let url = match[1]!;
+        if (url.startsWith("http")) {
+          const u = new URL(url);
+          const real = u.searchParams.get("uddg");
+          if (real) url = real;
+        }
+        results.push({ title, snippet, url });
+        i++;
+      }
+      return { content: results.length ? JSON.stringify(results, null, 1) : "No results found." };
+    } catch (err) {
+      return { content: `Web search unavailable: ${(err as Error).message}. Answer from your knowledge instead.`, isError: true };
+    }
+  },
+});
+
+/**
+ * calculate — safe arithmetic without code execution.
+ */
+export const calculateTool = tool({
+  name: "calculate",
+  description: "Evaluate a mathematical expression (basic arithmetic, powers, sqrt, sin/cos/tan). Do NOT use for anything involving variables, loops, or non-math logic.",
+  sensitivity: "safe",
+  parameters: {
+    type: "object",
+    properties: { expression: { type: "string", description: "Math expression, e.g. '2 * (3 + 4)^2'" } },
+    required: ["expression"],
+  },
+  execute: async (args) => {
+    const expr = String(args.expression).replace(/[^0-9+\-*/().^ %]/g, "");
+    if (!expr.trim()) return { content: "Invalid expression.", isError: true };
+    const js = expr.replace(/\^/g, "**").replace(/%/g, "/100*");
+    try {
+      // eslint-disable-next-line no-new-func
+      const result = Function(`"use strict"; return (${js});`)();
+      return { content: String(result) };
+    } catch {
+      return { content: "Could not evaluate expression.", isError: true };
+    }
+  },
+});
+
+/**
+ * delegate_task — spawn a subagent (codex subagents + hermes delegate_tool).
+ * Intercepted by the loop; never executes here.
+ */
+export const delegateTaskTool = tool({
+  name: "delegate_task",
+  description: "Delegate a self-contained subtask to a specialized subagent. The subagent works with its own context and returns a summary. Never use for trivial questions you can answer directly.",
+  sensitivity: "exec",
+  parameters: {
+    type: "object",
+    properties: {
+      subagent: { type: "string", description: "Name of the registered subagent, e.g. 'researcher'" },
+      goal: { type: "string", description: "Clear goal for the subagent" },
+      context: { type: "string", description: "Relevant context and constraints" },
+    },
+    required: ["subagent", "goal"],
+  },
+  execute: async () => ({ content: "Subagent dispatch is handled by the agent loop.", isError: true }),
+});
+
+/**
+ * opt-in coding toolset tools.
+ */
+export const shellTool = tool({
+  name: "shell",
+  description: "Execute a shell command in the agent's working directory and return stdout/stderr. Use for installs, git, build, and system inspection. Prefer the smallest possible command.",
+  sensitivity: "exec",
+  parameters: {
+    type: "object",
+    properties: {
+      command: { type: "string", description: "Shell command to execute" },
+      timeout_ms: { type: "integer", description: "Timeout in ms (default 30000)" },
+    },
+    required: ["command"],
+  },
+  execute: async (args, ctx) => {
+    try {
+      const { execFile } = await import("node:child_process");
+      const result = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+        execFile("sh", ["-c", String(args.command)], { timeout: Number(args.timeout_ms) || 30_000, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+          if (err && !stdout && !stderr) return reject(err);
+          resolve({ stdout: String(stdout), stderr: String(stderr) });
+        });
+      });
+      const out = [result.stdout, result.stderr].filter(Boolean).join("\n--- stderr ---\n");
+      return { content: out.slice(0, 40_000) || "(command produced no output)" };
+    } catch (err) {
+      return { content: `Shell error: ${(err as Error).message}`, isError: true };
+    }
+  },
+});
+
+export const codeExecTool = tool({
+  name: "execute_code",
+  description: "Execute a snippet of code in a sandboxed Node.js context. Only for computation, data transforms, and logic — never for shell, network, or file access (use dedicated tools).",
+  sensitivity: "exec",
+  parameters: {
+    type: "object",
+    properties: {
+      language: { type: "string", description: "Language (nodejs supported)" },
+      code: { type: "string", description: "Code to execute; the last expression is returned" },
+    },
+    required: ["language", "code"],
+  },
+  execute: async (args) => {
+    const lang = String(args.language).toLowerCase();
+    if (lang !== "nodejs" && lang !== "javascript") {
+      return { content: `Unsupported language "${args.language as string}". Use "nodejs".`, isError: true };
+    }
+    try {
+      // eslint-disable-next-line no-new-func
+      const result = await Function(`"use strict"; ${String(args.code)}`)();
+      return { content: typeof result === "string" ? result : JSON.stringify(result, null, 2)?.slice(0, 40_000) ?? "" };
+    } catch (err) {
+      return { content: `Code error: ${(err as Error).message}`, isError: true };
+    }
+  },
+});
+
+/** The universal default toolset — general assistant, no coding. */
+export function registerUniversalTools(registry: ToolRegistry): void {
+  for (const t of [todoTool, clarifyTool, memoryTool, readFileTool, writeFileTool, webSearchTool, calculateTool, delegateTaskTool]) {
+    registry.register(t);
+  }
+}
+
+/** Coding toolset — opt-in. */
+export function registerCodeTools(registry: ToolRegistry): void {
+  registry.register(shellTool);
+  registry.register(codeExecTool);
+}

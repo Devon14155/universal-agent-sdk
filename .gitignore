@@ -1,0 +1,6 @@
+node_modules
+dist
+dist-browser
+.omni-threads
+.omni-memory.json
+*.log

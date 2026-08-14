@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>@omni/agent — browser demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 3rem auto; padding: 0 1rem; background: #0d1117; color: #e6edf3; }
+    h1 { font-size: 1.4rem; }
+    .hint { color: #8b949e; font-size: .85rem; margin-bottom: 1rem; }
+    #log { border: 1px solid #30363d; border-radius: 8px; padding: 1rem; min-height: 180px; max-height: 320px; overflow-y: auto; margin-bottom: 1rem; font-family: ui-monospace, monospace; font-size: .85rem; white-space: pre-wrap; }
+    form { display: flex; gap: .5rem; }
+    input { flex: 1; padding: .6rem; border-radius: 6px; border: 1px solid #30363d; background: #161b22; color: #e6edf3; }
+    button { padding: .6rem 1.2rem; border-radius: 6px; border: none; background: #238636; color: #fff; cursor: pointer; }
+    button:disabled { background: #21262d; color: #8b949e; }
+    .ev-tool { color: #79c0ff; } .ev-ask { color: #ffa657; } .ev-fin { color: #7ee787; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>@omni/agent — in your browser</h1>
+  <p class="hint">Your API key stays in this tab (never sent anywhere but the model endpoint you configure). Enter your OpenAI-compatible key below.</p>
+
+  <label>API key&nbsp;<input id="key" type="password" placeholder="sk-..." style="width: 300px" /></label>
+  <p class="hint">Default model: openai:gpt-5. Override with e.g. <code>openrouter:nousresearch/hermes-3.5:free</code> in the input prefix area if you like.</p>
+
+  <div id="log"></div>
+
+  <form id="form">
+    <input id="input" placeholder="Ask the universal agent anything…" autofocus />
+    <button id="send" type="submit">Send</button>
+  </form>
+
+  <script type="module">
+    // In a real app, install via npm and bundle; here we import the built ESM output.
+    import { OmniAgent } from "/dist/index.js";
+
+    const log = (text, cls) => {
+      const span = document.createElement("div");
+      if (cls) span.className = cls;
+      span.textContent = text;
+      logEl.appendChild(span);
+      logEl.scrollTop = logEl.scrollHeight;
+    };
+
+    const logEl = document.getElementById("log");
+    const form = document.getElementById("form");
+    const input = document.getElementById("input");
+    const keyInput = document.getElementById("key");
+    const sendBtn = document.getElementById("send");
+
+    let agent = null;
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const apiKey = keyInput.value.trim();
+      if (!apiKey) { alert("Enter your API key first."); return; }
+
+      if (!agent) {
+        agent = OmniAgent.create({
+          model: "openai:gpt-5",
+          apiKey,
+          toolsets: ["universal"],
+          permission: { default: "auto" },
+        });
+        agent.on("content", (ev) => log(ev.content ?? "", null));
+        agent.on("toolCallStart", (ev) => ev.toolCall && log(`▸ tool: ${ev.toolCall.name}(${JSON.stringify(ev.toolCall.args)})`, "ev-tool"));
+        agent.on("toolCallEnd", (ev) => ev.toolResult && log(`✓ result: ${ev.toolResult.content.slice(0, 150)}`, "ev-tool"));
+        agent.on("elicitation", (ev) => log(`? ${ev.question}`, "ev-ask"));
+      }
+
+      const message = input.value.trim();
+      if (!message) return;
+      log(`you: ${message}`);
+      input.value = "";
+      sendBtn.disabled = true;
+
+      try {
+        const reply = await agent.chat(message);
+        log(`agent: ${reply}`, "ev-fin");
+      } catch (err) {
+        log(`error: ${err.message}`, "ev-ask");
+      } finally {
+        sendBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

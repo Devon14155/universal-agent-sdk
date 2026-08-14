@@ -1,0 +1,216 @@
+/**
+ * Core types for the Omni Agent SDK.
+ *
+ * Design lineage:
+ *  - ToolSpec / function schemas → OpenAI Codex CLI (`tools/src/tool_spec.ts`,
+ *    OpenAI Responses API "function" tools)
+ *  - Typed event streams → openCode (`ProviderEvent` / `AgentEvent` channels)
+ *  - Toolsets, skills, delegation, verification → NousResearch hermes-agent
+ */
+
+/* ───────────────────────── Messages & tool calls ───────────────────────── */
+
+export interface JsonSchemaObject {
+  type: "object";
+  properties?: Record<string, JsonSchema>;
+  required?: string[];
+  description?: string;
+  additionalProperties?: boolean;
+}
+
+export type JsonSchema =
+  | { type: "string"; enum?: string[]; description?: string; default?: string }
+  | { type: "number"; description?: string; default?: number }
+  | { type: "integer"; description?: string; default?: number }
+  | { type: "boolean"; description?: string; default?: boolean }
+  | { type: "array"; items?: JsonSchema; description?: string }
+  | { type: "null" }
+  | { anyOf: JsonSchema[]; description?: string }
+  | JsonSchemaObject;
+
+export interface ChatMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content?: string;
+  reasoning?: string; // e.g. <think> blocks / reasoning_content
+  name?: string;
+  tool_call_id?: string;
+  tool_calls?: ToolCall[];
+}
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface ToolResult {
+  tool_call_id: string;
+  content: string;
+  isError?: boolean;
+}
+
+/* ───────────────────────── Tooling ───────────────────────── */
+
+export interface ToolSpec {
+  name: string;
+  description: string;
+  parameters: JsonSchemaObject;
+  /** If true, the tool is deferred: only listed when requested. */
+  defer?: boolean;
+  /** If true, the tool is exposed to subagents (default true). */
+  exposeToSubagents?: boolean;
+  /** Safety level used by guardrails and permission policies. */
+  sensitivity?: "safe" | "read" | "write" | "exec";
+}
+
+export interface ToolExecution {
+  content: string;
+  isError?: boolean;
+}
+
+export interface Tool {
+  spec: ToolSpec;
+  execute(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolExecution>;
+}
+
+export interface ToolContext {
+  /** Session id of the current conversation. */
+  sessionId: string;
+  /** Emit interim progress visible to the host app. */
+  notify(message: string): void;
+  /** Abort signal for long-running tools. */
+  signal?: AbortSignal;
+}
+
+export interface SkillPack {
+  name: string;
+  description: string;
+  triggers: string[]; // substrings/keywords that activate the skill
+  content: string; // markdown instructions injected into context
+}
+
+/* ───────────────────────── Permission ───────────────────────── */
+
+export type ApprovalLevel = "auto" | "ask" | "deny";
+
+export interface PermissionRequest {
+  id: string;
+  sessionId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  description: string;
+}
+
+export interface PermissionDecision {
+  granted: boolean;
+  /** When false, the agent receives this as the tool result. */
+  rationale?: string;
+}
+
+/* ───────────────────────── Events (openCode-style typed stream) ───────── */
+
+export type AgentEventType =
+  | "content" // assistant text delta
+  | "thinking" // reasoning/research delta
+  | "toolCallStart"
+  | "toolCallEnd"
+  | "error"
+  | "elicitation" // human-in-the-loop question from the agent
+  | "finish"
+  | "compaction" // context was summarized
+  | "delegateStart" | "delegateEnd";
+
+export interface AgentEvent {
+  type: AgentEventType;
+  sessionId: string;
+  content?: string;
+  toolCall?: ToolCall;
+  toolResult?: ToolResult;
+  error?: Error;
+  question?: string; // elicitation prompt
+  done?: boolean;
+  finishReason?: "stop" | "tool_use" | "length" | "cancelled" | "error" | "guardrail_halt";
+}
+
+/* ───────────────────────── Providers (BYOK) ───────────────────────── */
+
+export type AuthType = "api_key" | "bearer" | "none";
+
+export interface ProviderProfile {
+  /** Provider identifier, e.g. "openai", "anthropic", "openrouter", "ollama". */
+  name: string;
+  /** Default base URL. Users can override via config.baseUrl. */
+  baseUrl: string;
+  authType: AuthType;
+  /** Model catalog for this provider (used by fallback chains). */
+  models?: string[];
+  /** Chat completions with tool calls; "responses" enables OpenAI Responses API. */
+  apiMode: "chat_completions" | "responses";
+  /** Optional quirks: omit empty tool choice, reasoning support, etc. */
+  quirks?: {
+    /** Wrap tool call args in {"input": {...}} envelope (Responses API style). */
+    inputEnvelope?: boolean;
+    /** Include reasoning_content / expose thinking. */
+    reasoning?: boolean;
+    /** Use natively-typed function tools (true) vs OpenAI-style (false). */
+    nativeTools?: boolean;
+    /** Stream tool call deltas as separate chunks. */
+    streamToolCalls?: boolean;
+  };
+}
+
+export interface CompletionChoice {
+  content: string;
+  reasoning?: string;
+  toolCalls: ToolCall[];
+  finishReason: "stop" | "tool_calls" | "length" | "content_filter" | "error";
+  usage: { promptTokens: number; completionTokens: number };
+}
+
+export interface CompletionRequest {
+  model: string;
+  messages: ChatMessage[];
+  tools?: ToolSpec[];
+  temperature?: number;
+  maxTokens?: number;
+  signal?: AbortSignal;
+  /** Emit raw text deltas to the host app. */
+  onDelta?(delta: string): void;
+  onThinkingDelta?(delta: string): void;
+}
+
+/**
+ * Provider client — one per configured endpoint.
+ */
+export interface ProviderClient {
+  complete(req: CompletionRequest): Promise<CompletionChoice>;
+}
+
+/* ───────────────────────── Config ───────────────────────── */
+
+export interface OmniAgentConfig {
+  /** "provider:model" e.g. "openai:gpt-5", "anthropic:claude-sonnet-4-5", "ollama:qwen3". */
+  model: string;
+  /** BYOK — required. */
+  apiKey?: string;
+  /** BYOK — override the provider's default base URL. */
+  baseUrl?: string;
+  /** System instructions for the agent. */
+  instructions?: string;
+  /** Toolset names to enable. Default: ["universal"]. */
+  toolsets?: string[];
+  /** Fallback models tried on capacity/5xx errors, in order. */
+  fallbackModels?: string[];
+  /** Max consecutive tool iterations per turn before forced answer. */
+  maxIterations?: number;
+  /** Default approval level for tools. */
+  permission?: { default: ApprovalLevel; grants?: Record<string, ApprovalLevel> };
+  /** Long-term memory toggle. */
+  memory?: { enabled?: boolean; path?: string };
+  /** Max conversation tokens before auto-summarization. */
+  maxContextTokens?: number;
+  /** Advisory fan-out: extra models asked to review before final answer. */
+  moa?: { enabled?: boolean; models?: string[] };
+  /** Abort the whole agent from outside. */
+  signal?: AbortSignal;
+}
