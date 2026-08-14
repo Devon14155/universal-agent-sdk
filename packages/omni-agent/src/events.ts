@@ -25,6 +25,7 @@ export class AgentEvents {
         fn(event);
       } catch (err) {
         // A misbehaving host listener must never kill the agent loop.
+        // eslint-disable-next-line no-console
         console.error("[omni-agent] listener error:", err);
       }
     }

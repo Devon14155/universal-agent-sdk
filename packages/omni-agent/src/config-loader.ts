@@ -54,7 +54,6 @@ export async function loadAgentFromConfig(path: string): Promise<OmniAgentConfig
   const isYaml = /\.(ya?ml)$/i.test(path);
   if (isYaml) {
     try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
       const yaml: { parse(t: string): unknown } = await (Function(`return import("yaml")`)() as Promise<{ parse(t: string): unknown }>);
       parsed = yaml.parse(raw) as AgentConfigFile;
     } catch (err) {

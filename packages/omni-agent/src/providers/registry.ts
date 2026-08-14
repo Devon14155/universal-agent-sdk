@@ -1,4 +1,4 @@
-import type { AuthType, ProviderProfile } from "../types.js";
+import type { ProviderProfile } from "../types.js";
 
 /**
  * Declarative provider profiles — inspired by hermes-agent's

@@ -50,8 +50,6 @@ interface ParsedHunk {
  *   >>>>>>>
  */
 const CREATE_RE = /^=======\s*<<<<<<<\s*CREATE\s*$/;
-const APPEND_RE = /^=======\s*<<<<<<<\s*APPEND\s*$/;
-const DELETE_RE = /^=======\s*<<<<<<<\s*DELETE\s*$/;
 const SEARCH_RE = /^<<<<<<<\s*SEARCH\s*$/;
 const SPLIT_RE = /^=======\s*$/;
 const REPLACE_RE = /^>>>>>>>\s*REPLACE\s*$/;

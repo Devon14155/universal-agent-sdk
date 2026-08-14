@@ -1,4 +1,4 @@
-import type { ChatMessage, CompletionChoice, ProviderClient, ToolSpec } from "./types.js";
+import type { ChatMessage, CompletionChoice, ProviderClient } from "./types.js";
 
 /**
  * Context compaction — codex `compact.ts` + hermes conversation_compression:

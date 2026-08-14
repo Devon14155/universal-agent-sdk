@@ -1,4 +1,4 @@
-import type { ChatMessage, ProviderClient, ToolSpec } from "./types.js";
+import type { ChatMessage, ProviderClient } from "./types.js";
 
 /**
  * Mixture-of-Agents advisory (hermes-agent moa_loop, light version).

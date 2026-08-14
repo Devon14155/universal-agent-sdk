@@ -623,11 +623,14 @@ export class CompiledGraph<S extends Record<string, unknown> = Record<string, un
 
     let next: string[] = checkpoint?.next ?? [START];
     let steps = 0;
-    let interrupted = false;
+    const interrupted = false;
     let interruptEntry: PauseEntry | undefined;
-    let interruptMessage = "";
+    const interruptMessage = "";
     let interruptValue: unknown;
 
+    void interruptEntry;
+    void interruptMessage;
+    void interruptValue;
     // The node currently waiting on an interrupt() — resolved by resume().
     const pendingPause = pending
       ? { message: pending.message, value: pending.value }

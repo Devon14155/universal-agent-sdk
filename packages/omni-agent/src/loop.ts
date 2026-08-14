@@ -1,17 +1,16 @@
 import { uuid } from "./env.js";
 import { AgentEvents } from "./events.js";
 import { HookRegistry } from "./hooks.js";
-import { gatherAdvisory } from "./moa.js";
 import { PermissionService } from "./permission.js";
 import { ProviderClientImpl, truncateResult } from "./providers/client.js";
-import { getProfile, parseModelRef } from "./providers/registry.js";
-import { buildSubagentConfig, buildSubagentPrompt, type ResolvedSubagent, type SubagentDef } from "./subagent.js";
+import { parseModelRef } from "./providers/registry.js";
+import { buildSubagentConfig, buildSubagentPrompt, type ResolvedSubagent } from "./subagent.js";
 import { compact, DEFAULT_MAX_CONTEXT_TOKENS, estimateTokens } from "./compaction.js";
-import { type TodoStore } from "./todo.js";
-import { type CheckpointStore } from "./checkpoint.js";
 import { ToolRegistry } from "./tools/registry.js";
+import type { TodoStore } from "./todo.js";
+import type { CheckpointStore } from "./checkpoint.js";
 import { resolveToolsets } from "./tools/tool.js";
-import type { ChatMessage, CompletionChoice, OmniAgentConfig, ToolCall, ToolResult, ToolSpec } from "./types.js";
+import type { ChatMessage, CompletionChoice, OmniAgentConfig, ToolResult, ToolSpec } from "./types.js";
 import { ContextWindowExceededError } from "./types.js";
 
 /**

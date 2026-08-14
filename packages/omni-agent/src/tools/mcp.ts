@@ -1,4 +1,4 @@
-import type { Tool, ToolContext, ToolExecution, ToolSpec } from "../types.js";
+import type { Tool, ToolExecution, ToolSpec } from "../types.js";
 
 /**
  * MCP (Model Context Protocol) bridge — load tools from external MCP servers

@@ -20,7 +20,6 @@ import type { RecurringOptions, RecurringRun } from "./types.js";
 import type {
   ChatMessage,
   OmniAgentConfig,
-  SkillPack,
   Tool,
 } from "./types.js";
 
@@ -321,7 +320,7 @@ export class OmniAgent {
   }
 
   buildClient(model: string): ProviderClientImpl {
-    const { provider, model: _modelName } = parseModelRef(model);
+    const { provider } = parseModelRef(model);
     const profile = getProfile(provider);
     const apiKey = this.config.apiKey ?? process.env?.[apiKeyEnvFor(provider)] ?? undefined;
     const baseUrl = this.config.baseUrl ?? undefined;

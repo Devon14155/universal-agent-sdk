@@ -16,7 +16,9 @@ export function uuid(): string {
   throw new Error("No crypto available. Provide a UUID function via setUuid().");
 }
 
+// customUuid is reserved for future host-injected ID generators (nanoid etc.)
 let customUuid: (() => string) | undefined;
+void customUuid;
 
 /** Let a host inject its own ID generator (e.g. nanoid in the browser). */
 export function setUuid(fn: () => string): void {

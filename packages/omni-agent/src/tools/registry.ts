@@ -92,7 +92,7 @@ export const clarifyTool = tool({
     },
     required: ["question"],
   },
-  execute: async (args, ctx) => {
+  execute: (args, ctx) => {
     ctx.notify(`Clarifying: ${args.question as string}`);
     return { content: "Waiting for user answer." };
   },
@@ -246,12 +246,11 @@ export const calculateTool = tool({
     properties: { expression: { type: "string", description: "Math expression, e.g. '2 * (3 + 4)^2'" } },
     required: ["expression"],
   },
-  execute: async (args) => {
+  execute: (args) => {
     const expr = String(args.expression).replace(/[^0-9+\-*/().^ %]/g, "");
     if (!expr.trim()) return { content: "Invalid expression.", isError: true };
     const js = expr.replace(/\^/g, "**").replace(/%/g, "/100*");
     try {
-      // eslint-disable-next-line no-new-func
       const result = Function(`"use strict"; return (${js});`)();
       return { content: String(result) };
     } catch {
@@ -277,7 +276,7 @@ export const delegateTaskTool = tool({
     },
     required: ["subagent", "goal"],
   },
-  execute: async () => ({ content: "Subagent dispatch is handled by the agent loop.", isError: true }),
+  execute: () => ({ content: "Subagent dispatch is handled by the agent loop.", isError: true }),
 });
 
 /**
@@ -295,7 +294,7 @@ export const shellTool = tool({
     },
     required: ["command"],
   },
-  execute: async (args, ctx) => {
+  execute: async (args) => {
     try {
       // openCode-style guardrails: refuse commands that target other processes
       // or the system itself rather than the working tree.
@@ -347,7 +346,7 @@ export const sessionSearchTool = tool({
     },
     required: ["query"],
   },
-  execute: async () => ({ content: "session_search is handled by the agent loop; enable thread persistence to use it.", isError: true }),
+  execute: () => ({ content: "session_search is handled by the agent loop; enable thread persistence to use it.", isError: true }),
 });
 
 export const codeExecTool = tool({
@@ -368,7 +367,6 @@ export const codeExecTool = tool({
       return { content: `Unsupported language "${args.language as string}". Use "nodejs".`, isError: true };
     }
     try {
-      // eslint-disable-next-line no-new-func
       const result = await Function(`"use strict"; ${String(args.code)}`)();
       return { content: typeof result === "string" ? result : JSON.stringify(result, null, 2)?.slice(0, 40_000) ?? "" };
     } catch (err) {

@@ -4,7 +4,6 @@ import {
   type CompletionChoice,
   type CompletionRequest,
   type ProviderProfile,
-  type ToolSpec,
 } from "../types.js";
 
 /**
@@ -155,7 +154,7 @@ export class ProviderClientImpl {
     let content = "";
     let reasoning = "";
     let finishReason: CompletionChoice["finishReason"] = "stop";
-    let toolCalls: CompletionChoice["toolCalls"] = [];
+    const toolCalls: CompletionChoice["toolCalls"] = [];
     const indexArgs: Record<number, string> = {};
     const indexNames: Record<number, string> = {};
     let promptTokens = 0;
@@ -252,7 +251,7 @@ export class ProviderClientImpl {
    *    errors (429/503) wait 30/60/90/120s instead of hammering the same
    *    overloaded window — capped at interactive-friendly durations.
    */
-  private async backoff(err: Error, attempt: number, maxRetries: number): Promise<void> {
+  private async backoff(err: Error, attempt: number, _maxRetries: number): Promise<void> {
     const status = (err as Error & { status?: number }).status;
     const headers = (err as Error & { headers?: Record<string, string> }).headers;
 

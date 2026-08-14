@@ -83,7 +83,7 @@ export { topicReducer, ephemeralReducer, command, send, isCommand } from "./grap
 export type { Command, Send, RetryPolicy } from "./graph.js";
 
 // ── v0.8.0: CrewAI/AutoGen multi-agent role debate + LangSmith observability
-export { DebatePanel, Crew } from "./debate.js";
+export { DebatePanel, Crew, agentSystemPrompt } from "./debate.js";
 export type {
   DebateAgent,
   DebateResult,

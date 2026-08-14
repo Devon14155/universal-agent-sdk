@@ -1,5 +1,4 @@
 import type { OmniAgentConfig, ToolSpec } from "./types.js";
-import type { ToolRegistry } from "./tools/registry.js";
 
 /**
  * Subagents — fusing codex's composable subagents (awaiter, explorer) with

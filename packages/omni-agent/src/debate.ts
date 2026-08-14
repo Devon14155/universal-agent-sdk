@@ -110,10 +110,8 @@ export interface DebateEvent {
     message: string;
   };
 }
-
-/* ───────────────────────── system prompt engineering ───────────────────────── */
-
-function agentSystemPrompt(a: DebateAgent, transcriptSummary: string): string {
+/* System prompt builder — exported so hosts can compose custom panel prompts. */
+export function agentSystemPrompt(a: DebateAgent, transcriptSummary: string): string {
   const lines = [
     `You are the ${a.role} in a multi-agent discussion panel.`,
     `Your goal: ${a.goal}`,
